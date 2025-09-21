@@ -1,0 +1,2848 @@
+#!/bin/bash
+# Hotbox
+# Author: Martian1337
+# License: MIT
+# Usage: sudo ./hotbox.sh [--dry-run]
+
+set -euo pipefail
+shopt -s nullglob
+
+### Globals ###
+DRY_RUN=0
+PREFLIGHT_ONLY=0
+BACKUP_DIR="/root/hotbox_backups_$(date +%Y%m%d%H%M%S)"
+SKIP_PROMPTS=0
+
+# --- Scheduling helpers (daily/weekly/monthly) ---
+ROLLBACK_SCRIPT="./hotbox_rollback.sh"
+LOGFILE="/var/log/hotbox.log"
+
+# User selections and defaults
+C2_PORT=4444
+C2_LOCALONLY="no"
+SSH_ALLOWED_IP="127.0.0.1"
+IPV6_ENABLED="yes"
+FIREWALL_BACKEND="iptables"
+INSTALL_NGINX="no"
+INSTALL_APACHE="no"
+ENABLE_AUDITD="no"
+ENABLE_TMP_HARDEN="no"
+ENABLE_BLOCKLISTS="no"
+ENABLE_SPAMHAUS="no"
+ENABLE_ETBLOCKS="no"
+FAIL2BAN_BANTIME=3600
+FAIL2BAN_MAXRETRY=4
+ENABLE_PATCHME="no"
+PATCHME_SCHEDULE="0 3 * * 0"   # Sundays 3AM
+ENABLE_PURGEME="no"
+PURGEME_SCHEDULE="0 4 * * 0"   # Sundays 4AM
+SUMMARY_USE_FQDN="no"
+
+### Helper Functions ###
+
+log() {
+  local msg="$1"
+  echo -e "[INFO] $msg"
+  echo -e "[INFO] $msg" >> "$LOGFILE"
+}
+
+error() {
+  local msg="$1"
+  echo -e "[ERROR] $msg" >&2
+  echo -e "[ERROR] $msg" >> "$LOGFILE"
+  exit 1
+}
+
+run_cmd() {
+  # Runs a command, respect dry-run mode
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] $*"
+  else
+    eval "$@"
+  fi
+}
+
+backup_file() {
+  # Copies file to backup dir if it exists
+  local file="$1"
+  if [ -f "$file" ]; then
+    mkdir -p "$BACKUP_DIR"
+    cp -a "$file" "$BACKUP_DIR/"
+    log "Backed up $file to $BACKUP_DIR"
+  fi
+}
+
+detect_distro() {
+  if [ -f /etc/os-release ]; then
+    . /etc/os-release
+    DISTRO_ID=${ID,,}
+    # Provide fallback empty string if ID_LIKE is not set
+    DISTRO_ID_LIKE=${ID_LIKE:-""}
+    DISTRO_ID_LIKE=${DISTRO_ID_LIKE,,}
+  else
+    error "Unable to detect Linux distribution"
+  fi
+}
+
+
+check_root() {
+  if [ "$(id -u)" -ne 0 ]; then
+    error "This script must be run as root"
+  fi
+}
+
+check_network() {
+  # Simple network check
+  if ! ping -c1 -W1 9.9.9.9 &>/dev/null; then
+    error "No network connectivity detected. Please check your connection."
+  fi
+}
+
+wait_for_pkg_mgr() {
+  # Waits for package manager locks to be released
+  local mgr="$1"
+  case "$mgr" in
+    apt)
+      while fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || fuser /var/lib/apt/lists/lock >/dev/null 2>&1; do
+        log "Waiting for apt locks to be released..."
+        sleep 3
+      done
+      ;;
+    dnf|yum)
+      while pgrep -x yum >/dev/null || pgrep -x dnf >/dev/null; do
+        log "Waiting for yum/dnf to finish..."
+        sleep 3
+      done
+      ;;
+    pacman)
+      while fuser /var/lib/pacman/db.lck >/dev/null 2>&1; do
+        log "Waiting for pacman lock to be released..."
+        sleep 3
+      done
+      ;;
+    *)
+      ;;
+  esac
+}
+
+detect_pkg_manager() {
+  if command -v apt-get &>/dev/null; then
+    PKG_MGR="apt"
+  elif command -v dnf &>/dev/null; then
+    PKG_MGR="dnf"
+  elif command -v yum &>/dev/null; then
+    PKG_MGR="yum"
+  elif command -v pacman &>/dev/null; then
+    PKG_MGR="pacman"
+  elif command -v zypper &>/dev/null; then
+    PKG_MGR="zypper"
+  else
+    error "Unsupported package manager. Exiting."
+  fi
+}
+
+# --- Help menu ---
+print_help() {
+  cat <<'EOF'
+Hotbox - Comprehensive Linux Server Hardening Script
+
+Usage:
+  sudo ./hotbox.sh [flags]
+
+Flags:
+  --dry-run                 Preview actions without applying changes
+  --preflight-only          Run preflight checks and exit (no changes)
+  --auto, -a                Non-interactive: mode=both, install nginx+apache, C2 defaults
+  --auto-webserver[=val], -aw[=val]  Non-interactive: web-only; val: nginx|apache|both (default: both)
+  -nginx                    Shortcut for --auto-webserver=nginx
+  -apache                   Shortcut for --auto-webserver=apache
+  --auto-c2, -ac            Non-interactive: C2-only defaults (port 4444, no extras)
+  -opsec                    Enable PatchMe & PurgeMe (standalone: opsec-only config and exit)
+  -h, --help, ?, -?         Show this help and exit
+
+Examples:
+  user@hotbox$ sudo ./hotbox.sh --auto
+  user@hotbox$ sudo ./hotbox.sh -a
+  user@hotbox$ sudo ./hotbox.sh --auto-webserver=nginx
+  user@hotbox$ sudo ./hotbox.sh -aw apache
+  user@hotbox$ sudo ./hotbox.sh --auto-c2
+  user@hotbox$ sudo ./hotbox.sh -ac
+  user@hotbox$ sudo ./hotbox.sh -opsec
+  user@hotbox$ sudo ./hotbox.sh -opsec --auto-webserver=apache
+  user@hotbox$ SUMMARY_HOST_OVERRIDE=203.0.113.10 sudo ./hotbox.sh --auto
+EOF
+}
+
+
+install_packages() {
+  # Installs packages with appropriate package manager
+  local packages=("$@")
+  case "$PKG_MGR" in
+    apt)
+      # Temporarily block service auto-start during apt installs to avoid noisy systemctl errors under sudo/minimal envs
+      local POLICY_RC_CREATED=0
+      if [ "$DRY_RUN" -eq 1 ]; then
+        echo "[DRY-RUN] Would create /usr/sbin/policy-rc.d (exit 101) to block service autostart during apt install"
+      else
+        if [ ! -f /usr/sbin/policy-rc.d ]; then
+          cat > /usr/sbin/policy-rc.d <<'EOF'
+#!/bin/sh
+exit 101
+EOF
+          chmod +x /usr/sbin/policy-rc.d
+          POLICY_RC_CREATED=1
+        fi
+      fi
+      wait_for_pkg_mgr apt
+      run_cmd apt-get update -y
+      run_cmd apt-get install -y "${packages[@]}"
+      # Remove the temporary policy-rc.d if we created it
+      if [ "$POLICY_RC_CREATED" -eq 1 ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+          echo "[DRY-RUN] Would remove /usr/sbin/policy-rc.d"
+        else
+          rm -f /usr/sbin/policy-rc.d || true
+        fi
+      fi
+      ;;
+    yum)
+      wait_for_pkg_mgr yum
+      run_cmd yum install -y "${packages[@]}"
+      ;;
+    dnf)
+      wait_for_pkg_mgr dnf
+      run_cmd dnf install -y "${packages[@]}"
+      ;;
+    pacman)
+      wait_for_pkg_mgr pacman
+      run_cmd pacman -Sy --noconfirm "${packages[@]}"
+      ;;
+    zypper)
+      run_cmd zypper --non-interactive install "${packages[@]}"
+      ;;
+    *)
+      error "Unsupported package manager: $PKG_MGR"
+      ;;
+  esac
+}
+
+# --- Preflight helpers ---
+preflight_add_warn() { PREFLIGHT_WARN_COUNT=$((PREFLIGHT_WARN_COUNT+1)); log "[WARN] $1"; }
+preflight_add_fail() { PREFLIGHT_FAIL_COUNT=$((PREFLIGHT_FAIL_COUNT+1)); error "$1"; }
+
+is_port_in_use() {
+  local port="$1"
+  if command -v ss >/dev/null 2>&1; then
+    ss -lnt '( sport = :'"$port"' )' | awk 'NR>1{exit 0} END{exit (NR>1)?0:1}'
+  elif command -v netstat >/dev/null 2>&1; then
+    netstat -lnt | awk '{print $4}' | grep -q ":$port$"
+  elif command -v lsof >/dev/null 2>&1; then
+    lsof -iTCP:"$port" -sTCP:LISTEN -nP >/dev/null 2>&1
+  else
+    return 1
+  fi
+}
+
+check_pkgmgr_locks() {
+  case "$PKG_MGR" in
+    apt)
+      if fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || fuser /var/lib/apt/lists/lock >/dev/null 2>&1; then
+        preflight_add_fail "Apt locks present. Wait for other package operations to finish."
+      fi
+      ;;
+    dnf|yum)
+      if pgrep -x yum >/dev/null || pgrep -x dnf >/dev/null; then
+        preflight_add_fail "Yum/DNF is running. Try again later."
+      fi
+      ;;
+    pacman)
+      if fuser /var/lib/pacman/db.lck >/dev/null 2>&1; then
+        preflight_add_fail "Pacman lock present. Try again later."
+      fi
+      ;;
+  esac
+}
+
+# --- systemd helpers (handle non-systemd environments gracefully) ---
+has_systemd() {
+  command -v systemctl >/dev/null 2>&1
+}
+
+safe_systemctl() {
+  # Usage: safe_systemctl <subcommand> [args...]
+  local subcmd="$1"; shift || true
+  if has_systemd; then
+    run_cmd systemctl "$subcmd" "$@"
+    return $?
+  fi
+
+  # Fallbacks for non-systemd environments
+  local svc="${1:-}"
+  case "$subcmd" in
+    start|stop|restart|reload)
+      if command -v service >/dev/null 2>&1 && [ -n "$svc" ]; then
+        run_cmd service "$svc" "$subcmd" || true
+        return 0
+      fi
+      # App-specific fallbacks
+      case "$svc" in
+        nginx)
+          if command -v nginx >/dev/null 2>&1; then
+            case "$subcmd" in
+              restart)
+                nginx -t >/dev/null 2>&1 && (nginx -s reload || nginx) || true ;;
+              reload)
+                nginx -t >/dev/null 2>&1 && nginx -s reload || true ;;
+              start)
+                nginx || true ;;
+              stop)
+                nginx -s quit 2>/dev/null || pkill nginx 2>/dev/null || true ;;
+            esac
+            return 0
+          fi
+          ;;
+        apache2|httpd)
+          if command -v apachectl >/dev/null 2>&1; then
+            case "$subcmd" in
+              restart) apachectl -k restart 2>/dev/null || apachectl restart 2>/dev/null || true ;;
+              reload)  apachectl -k graceful 2>/dev/null || apachectl graceful 2>/dev/null || true ;;
+              start)   apachectl -k start 2>/dev/null || apachectl start 2>/dev/null || true ;;
+              stop)    apachectl -k stop 2>/dev/null || apachectl stop 2>/dev/null || true ;;
+            esac
+            return 0
+          fi
+          ;;
+        rsyslog)
+          # HUP rsyslogd to reload; best-effort
+          pkill -HUP rsyslogd 2>/dev/null || true
+          return 0
+          ;;
+      esac
+      log "[WARN] No fallback available for $svc $subcmd in non-systemd environment."
+      ;;
+    enable)
+      # Attempt to enable at boot with sysv tools, if available
+      if command -v update-rc.d >/dev/null 2>&1 && [ -n "$svc" ]; then
+        run_cmd update-rc.d "$svc" enable || true
+        return 0
+      elif command -v chkconfig >/dev/null 2>&1 && [ -n "$svc" ]; then
+        run_cmd chkconfig "$svc" on || true
+        return 0
+      else
+        log "[WARN] Cannot enable $svc at boot without systemd; skipping."
+      fi
+      ;;
+    *)
+      log "[WARN] systemd not available; skipping: systemctl $subcmd $*"
+      ;;
+  esac
+}
+
+safe_enable_and_start() {
+  local svc="$1"
+  safe_systemctl enable "$svc"
+  safe_systemctl start "$svc"
+}
+
+check_disk_space() {
+  local need_kb=102400 # ~100MB
+  for mp in / /etc /var; do
+    local free
+    free=$(df -Pk "$mp" | awk 'NR==2{print $4}')
+    if [ -n "$free" ] && [ "$free" -lt "$need_kb" ]; then
+      preflight_add_fail "Low disk space on $mp (<100MB). Free space before proceeding."
+    fi
+  done
+}
+
+check_dns_resolve() {
+  local host="$1"
+  [ -z "$host" ] && return 0
+  if ! getent ahosts "$host" >/dev/null 2>&1; then
+    preflight_add_warn "DNS resolution failed for $host."
+  fi
+}
+
+check_firewall_backend_available() {
+  case "$FIREWALL_BACKEND" in
+    iptables)
+      command -v iptables >/dev/null 2>&1 || preflight_add_fail "iptables not available."
+      ;;
+    ufw)
+      command -v ufw >/dev/null 2>&1 || preflight_add_fail "UFW not available."
+      ;;
+    *)
+      preflight_add_fail "Unknown firewall backend: $FIREWALL_BACKEND"
+      ;;
+  esac
+}
+
+preflight_check() {
+  PREFLIGHT_WARN_COUNT=0
+  PREFLIGHT_FAIL_COUNT=0
+  echo "Running preflight checks..."
+
+  # Privileges and platform
+  if [ "$(id -u)" -ne 0 ]; then
+    preflight_add_fail "Must run as root."
+  fi
+  [ -z "${DISTRO_ID:-}" ] && detect_distro
+  [ -z "${PKG_MGR:-}" ] && detect_pkg_manager
+  command -v systemctl >/dev/null 2>&1 || preflight_add_warn "systemd not detected; some features may be unavailable."
+  command -v rsyslogd >/dev/null 2>&1 || preflight_add_warn "rsyslog not detected; log suppression will be skipped."
+
+  # Network and DNS
+  if ! ping -c1 -W1 9.9.9.9 &>/dev/null; then
+    preflight_add_fail "No network connectivity (ping 9.9.9.9 failed)."
+  fi
+  # DNS for feature domains
+  [ "${C2_ACME_CERT:-no}" = "yes" ] && check_dns_resolve "$C2_ACME_DOMAIN"
+  [ "${C2_DOMAIN_FRONTING:-no}" = "yes" ] && check_dns_resolve "$C2_FRONT_DOMAIN"
+
+  # Package manager locks
+  check_pkgmgr_locks
+
+  # Disk space
+  check_disk_space
+
+  # Ports and service conflicts (based on selected features)
+  # C2 port
+  if [[ "${SERVER_MODE:-}" == "c2" || "${SERVER_MODE:-}" == "both" ]]; then
+    if is_port_in_use "$C2_PORT"; then
+      preflight_add_fail "C2 port $C2_PORT is already in use."
+    fi
+    if [ "${C2_REVERSE_PROXY:-no}" = "yes" ] && [ -n "${C2_PROXY_PORT:-}" ]; then
+      if is_port_in_use "$C2_PROXY_PORT"; then
+        preflight_add_fail "Reverse proxy port $C2_PROXY_PORT is already in use."
+      fi
+    fi
+    if [ "${C2_DOMAIN_FRONTING:-no}" = "yes" ]; then
+      is_port_in_use 443 && preflight_add_warn "Port 443 already in use; ensure it's the nginx managed by Hotbox."
+    fi
+  fi
+  # Web servers (if requested)
+  if [[ "${SERVER_MODE:-}" == "web" || "${SERVER_MODE:-}" == "both" ]]; then
+    if [ "${INSTALL_NGINX:-no}" = "yes" ] || [ "${INSTALL_APACHE:-no}" = "yes" ]; then
+      is_port_in_use 80 && preflight_add_warn "Port 80 in use; will re-use if nginx/apache already installed."
+      is_port_in_use 443 && preflight_add_warn "Port 443 in use; will re-use if nginx/apache already installed."
+    fi
+  fi
+
+  # Firewall backend availability
+  check_firewall_backend_available
+
+  # Feature-specific prerequisites
+  if [ "${C2_LD_PRELOAD_HIDE:-no}" = "yes" ]; then
+    command -v gcc >/dev/null 2>&1 || preflight_add_warn "gcc missing; will attempt to install before LD_PRELOAD build."
+  fi
+  if [ "${C2_TRAFFIC_SHAPING:-no}" = "yes" ]; then
+    command -v tc >/dev/null 2>&1 || preflight_add_warn "tc missing; will attempt to install iproute2."
+  fi
+  if [ "${ENABLE_BLOCKLISTS:-no}" = "yes" ]; then
+    command -v ipset >/dev/null 2>&1 || preflight_add_warn "ipset missing; will attempt to install."
+  fi
+  if [ "${C2_PROXY_RELAY:-no}" = "yes" ] || [ "${C2_MULTI_LISTENER:-no}" = "yes" ]; then
+    command -v socat >/dev/null 2>&1 || preflight_add_warn "socat missing; will attempt to install."
+  fi
+
+  # Config sanity checks
+  if command -v nginx >/dev/null 2>&1; then
+    nginx -t >/dev/null 2>&1 || preflight_add_warn "Existing nginx config test failed; Hotbox will attempt safe changes."
+  fi
+  if command -v apachectl >/dev/null 2>&1; then
+    apachectl configtest >/dev/null 2>&1 || preflight_add_warn "Existing Apache config test failed; changes may be risky."
+  fi
+
+  echo "Preflight: $PREFLIGHT_WARN_COUNT warnings, $PREFLIGHT_FAIL_COUNT errors."
+  [ "$PREFLIGHT_FAIL_COUNT" -eq 0 ]
+}
+
+prompt_webserver_choice() {
+  local prompt="$1"
+  local default="$2"
+  local ans
+  while true; do
+    read -rp "$prompt [$default]: " ans
+    ans=${ans:-$default}
+    case "${ans,,}" in
+      none|nginx|apache|both)
+        echo "${ans,,}"
+        return
+        ;;
+      *)
+        echo "Please enter one of: none, nginx, apache, both"
+        ;;
+    esac
+  done
+}
+
+
+enable_and_start_service() {
+  local svc="$1"
+  safe_enable_and_start "$svc"
+}
+
+validate_ip() {
+  local ip="$1"
+  # IPv4
+  if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    for octet in $(echo "$ip" | tr '.' ' '); do
+      if (( octet < 0 || octet > 255 )); then
+        return 1
+      fi
+    done
+    return 0
+  fi
+  # IPv6 (robust regex)
+  if [[ "$ip" =~ ^(([0-9A-Fa-f]{1,4}:){7}([0-9A-Fa-f]{1,4}|:)|([0-9A-Fa-f]{1,4}:){1,7}:|([0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|([0-9A-Fa-f]{1,4}:){1,5}(:[0-9A-Fa-f]{1,4}){1,2}|([0-9A-Fa-f]{1,4}:){1,4}(:[0-9A-Fa-f]{1,4}){1,3}|([0-9A-Fa-f]{1,4}:){1,3}(:[0-9A-Fa-f]{1,4}){1,4}|([0-9A-Fa-f]{1,4}:){1,2}(:[0-9A-Fa-f]{1,4}){1,5}|[0-9A-Fa-f]{1,4}:((:[0-9A-Fa-f]{1,4}){1,6})|:((:[0-9A-Fa-f]{1,4}){1,7}|:)|fe80:(:[0-9A-Fa-f]{0,4}){0,4}%[0-9a-zA-Z]{1,}|::(ffff(:0{1,4}){0,1}:){0,1}((25[0-5]|(2[0-4]|1{0,1}[0-9])?[0-9])\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9])?[0-9])|([0-9A-Fa-f]{1,4}:){1,4}:((25[0-5]|(2[0-4]|1{0,1}[0-9])?[0-9])\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9])?[0-9]))$ ]]; then
+    return 0
+  fi
+  return 1
+}
+
+validate_cron_schedule() {
+  # Basic validation: 5 space-separated fields
+  local schedule="$1"
+  if [[ "$schedule" =~ ^(\S+\s+){4}\S+$ ]]; then
+    return 0
+  else
+    return 1
+  fi
+}
+
+# --- Guided scheduling helpers (daily/weekly/monthly) ---
+normalize_dow() {
+  # Normalize various day-of-week inputs to 0-6 (0=Sun)
+  local v="${1,,}"
+  case "$v" in
+    0|7|sun|sunday) echo 0 ;;
+    1|mon|monday) echo 1 ;;
+    2|tue|tues|tuesday) echo 2 ;;
+    3|wed|weds|wednesday) echo 3 ;;
+    4|thu|thur|thurs|thursday) echo 4 ;;
+    5|fri|friday) echo 5 ;;
+    6|sat|saturday) echo 6 ;;
+    *) return 1 ;;
+  esac
+}
+
+prompt_frequency_choice() {
+  # Args: label, default
+  local label="$1"; local def="${2:-weekly}"; local ans
+  while true; do
+    read -rp "Choose $label schedule frequency (daily/weekly/monthly) [$def]: " ans
+    ans=${ans,,}
+    [ -z "$ans" ] && ans="$def"
+    case "$ans" in
+      daily|weekly|monthly) echo "$ans"; return 0 ;;
+      *) echo "Please enter 'daily', 'weekly', or 'monthly'." ;;
+    esac
+  done
+}
+
+prompt_hour() {
+  local label="$1"; local def="${2:-3}"; local v
+  while true; do
+    read -rp "Enter hour (0-23) for $label [$def]: " v
+    v=${v:-$def}
+    if [[ "$v" =~ ^[0-9]+$ ]] && (( v >= 0 && v <= 23 )); then
+      echo "$v"; return 0
+    else
+      echo "Invalid hour. Enter 0-23."
+    fi
+  done
+}
+
+prompt_minute() {
+  local label="$1"; local def="${2:-0}"; local v
+  while true; do
+    read -rp "Enter minute (0-59) for $label [$def]: " v
+    v=${v:-$def}
+    if [[ "$v" =~ ^[0-9]+$ ]] && (( v >= 0 && v <= 59 )); then
+      echo "$v"; return 0
+    else
+      echo "Invalid minute. Enter 0-59."
+    fi
+  done
+}
+
+prompt_day_of_week() {
+  local label="$1"; local def_raw="${2:-0}"; local ans norm
+  while true; do
+    read -rp "Enter day of week for $label (0-6 or Sun..Sat) [$def_raw]: " ans
+    ans=${ans:-$def_raw}
+    norm=$(normalize_dow "$ans") || true
+    if [ -n "${norm:-}" ]; then
+      echo "$norm"; return 0
+    else
+      echo "Invalid day. Use 0-6 (0=Sun) or names like Mon, Tue, ..."
+    fi
+  done
+}
+
+prompt_day_of_month() {
+  local label="$1"; local def="${2:-1}"; local v
+  while true; do
+    read -rp "Enter day of month for $label (1-31) [$def]: " v
+    v=${v:-$def}
+    if [[ "$v" =~ ^[1-9]$|^[12][0-9]$|^3[01]$ ]]; then
+      echo "$v"; return 0
+    else
+      echo "Invalid day of month. Enter 1-31."
+    fi
+  done
+}
+
+prompt_schedule() {
+  # Args: label, default_freq, default_minute, default_dow, default_hour, default_dom
+  local label="$1"; local dfreq="${2:-weekly}"; local dmin="${3:-0}"; local ddow="${4:-0}"; local dhour="${5:-3}"; local ddom="${6:-1}"
+  local freq min hour dow dom
+  freq=$(prompt_frequency_choice "$label" "$dfreq")
+  case "$freq" in
+    daily)
+      hour=$(prompt_hour "$label" "$dhour")
+      min=$(prompt_minute "$label" "$dmin")
+      echo "$min $hour * * *"
+      ;;
+    weekly)
+      hour=$(prompt_hour "$label" "$dhour")
+      min=$(prompt_minute "$label" "$dmin")
+      dow=$(prompt_day_of_week "$label" "$ddow")
+      echo "$min $hour * * $dow"
+      ;;
+    monthly)
+      hour=$(prompt_hour "$label" "$dhour")
+      min=$(prompt_minute "$label" "$dmin")
+      dom=$(prompt_day_of_month "$label" "$ddom")
+      echo "$min $hour $dom * *"
+      ;;
+  esac
+}
+
+prompt_yesno() {
+  local prompt="$1"
+  local default="$2" # yes/no
+  local ans
+  while true; do
+    read -rp "$prompt [$default]: " ans
+    ans=${ans,,}
+    if [[ -z "$ans" ]]; then
+      ans=$default
+    fi
+    case "$ans" in
+      y|yes) echo "yes"; return 0 ;;
+      n|no) echo "no"; return 0 ;;
+      *) echo "Please answer yes or no." ;;
+    esac
+  done
+}
+
+prompt_port() {
+  local prompt="$1"
+  local default="$2"
+  local port
+  while true; do
+    read -rp "$prompt [$default]: " port
+    port=${port:-$default}
+    if [[ "$port" =~ ^[0-9]+$ ]] && ((port > 0 && port < 65536)); then
+      echo "$port"
+      return 0
+    else
+      echo "Invalid port number. Enter a number between 1 and 65535."
+    fi
+  done
+}
+
+prompt_ip() {
+  local prompt="$1"
+  local default="$2"
+  local ip
+  while true; do
+    read -rp "$prompt [$default]: " ip
+    ip=${ip:-$default}
+    if validate_ip "$ip"; then
+      echo "$ip"
+      return 0
+    else
+      echo "Invalid IPv4 address."
+    fi
+  done
+}
+
+prompt_firewall_backend() {
+  local prompt="$1"
+  local default="$2"
+  local ans
+  while true; do
+    read -rp "$prompt [iptables/ufw] [$default]: " ans
+    ans=${ans,,}
+    if [[ -z "$ans" ]]; then ans=$default; fi
+    case "$ans" in
+      iptables|ufw) echo "$ans"; return 0 ;;
+      *) echo "Choose either 'iptables' or 'ufw'." ;;
+    esac
+  done
+}
+
+prompt_webserver() {
+  # Prompt user to select none/nginx/apache/both
+  local prompt="$1"
+  local default="$2"
+  local ans
+  while true; do
+    read -rp "$prompt [none/nginx/apache/both] [$default]: " ans
+    ans=${ans,,}
+    if [[ -z "$ans" ]]; then ans=$default; fi
+    case "$ans" in
+      none|nginx|apache|both) echo "$ans"; return 0 ;;
+      *) echo "Choose one of: none, nginx, apache, both." ;;
+    esac
+  done
+}
+
+prompt_cron_schedule() {
+  local prompt="$1"
+  local default="$2"
+  local schedule
+  while true; do
+    read -rp "$prompt [$default]: " schedule
+    schedule=${schedule:-$default}
+    if validate_cron_schedule "$schedule"; then
+      echo "$schedule"
+      return 0
+    else
+      echo "Invalid cron schedule format. Example: 0 3 * * 0"
+    fi
+  done
+}
+
+create_self_signed_cert() {
+  local cert_dir="$1"
+  local cert_key="$cert_dir/server.key"
+  local cert_crt="$cert_dir/server.crt"
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would create self-signed cert in $cert_dir"
+    return
+  fi
+
+  mkdir -p "$cert_dir"
+  openssl req -newkey rsa:4096 -nodes -keyout "$cert_key" -x509 -days 365 -out "$cert_crt" -subj "/CN=$(hostname)"
+  log "Created self-signed certificate at $cert_crt"
+}
+
+backup_configs() {
+  log "Backing up critical config files..."
+  mkdir -p "$BACKUP_DIR"
+
+  backup_file /etc/fstab
+  backup_file /etc/crontab
+  backup_file /etc/cron.d/root
+  backup_file /etc/cron.d
+  backup_file /etc/iptables/rules.v4  # Debian-based iptables
+  backup_file /etc/iptables/rules.v6
+  backup_file /etc/sysconfig/iptables # RedHat iptables config
+  backup_file /etc/fail2ban/jail.local
+  if [ -d /etc/nginx ]; then
+    backup_file /etc/nginx/nginx.conf
+    backup_file /etc/nginx/conf.d/default.conf
+  fi
+  if [ -d /etc/httpd ]; then
+    backup_file /etc/httpd/conf/httpd.conf
+    backup_file /etc/httpd/conf.d/ssl.conf
+  fi
+}
+
+create_rollback_script() {
+  # Write header and embed the actual BACKUP_DIR value
+  cat > "$ROLLBACK_SCRIPT" <<EOF
+#!/bin/bash
+# Rollback script generated by Hotbox to undo changes
+set -euo pipefail
+
+echo "Rolling back Hotbox changes..."
+
+BACKUP_DIR="${BACKUP_DIR}"
+EOF
+
+  # Append the rest without expanding variables now
+  cat >> "$ROLLBACK_SCRIPT" <<'EOF'
+
+# Restore all backed up files
+if [ -d "$BACKUP_DIR" ]; then
+  for f in "$BACKUP_DIR"/*; do
+    base=
+    base=$(basename "$f")
+    case "$base" in
+      fstab*) cp -a "$f" /etc/fstab || true ;;
+      crontab*) cp -a "$f" /etc/crontab || true ;;
+      jail.local*) cp -a "$f" /etc/fail2ban/jail.local || true ;;
+      nginx.conf*) cp -a "$f" /etc/nginx/nginx.conf || true ;;
+      default.conf*) cp -a "$f" /etc/nginx/conf.d/default.conf || true ;;
+      self-signed.conf*) cp -a "$f" /etc/nginx/snippets/self-signed.conf || true ;;
+      ssl.conf*) cp -a "$f" /etc/httpd/conf.d/ssl.conf || true ;;
+      httpd.conf*) cp -a "$f" /etc/httpd/conf/httpd.conf || true ;;
+      rules.v4*) cp -a "$f" /etc/iptables/rules.v4 || true ;;
+      rules.v6*) cp -a "$f" /etc/iptables/rules.v6 || true ;;
+      ufw.conf*) cp -a "$f" /etc/ufw/ufw.conf || true ;;
+      user.rules*) cp -a "$f" /etc/ufw/user.rules || true ;;
+      server.crt*) cp -a "$f" /etc/ssl/apache/server.crt || cp -a "$f" /etc/ssl/nginx/server.crt || true ;;
+      server.key*) cp -a "$f" /etc/ssl/apache/server.key || cp -a "$f" /etc/ssl/nginx/server.key || true ;;
+      *) ;;
+    esac
+  done
+  echo "Restored backups from $BACKUP_DIR"
+fi
+
+# Remount /tmp if fstab was restored
+mount -a || true
+
+# Remove PatchMe and PurgeMe from all crontabs
+crontab -l | grep -v 'PatchMe' | grep -v 'PurgeMe' | crontab - || true
+sed -i '/PatchMe/d;/PurgeMe/d' /etc/crontab || true
+for f in /etc/cron.d/*; do
+  [ -f "$f" ] && sed -i '/PatchMe/d;/PurgeMe/d' "$f" || true
+done
+
+# Remove c2-persist @reboot cron entry if present
+if crontab -l 2>/dev/null | grep -q -- "--c2-persist"; then
+  crontab -l 2>/dev/null | grep -v -- "--c2-persist" | crontab - || true
+fi
+
+# Restore firewall (iptables or ufw)
+if command -v ufw &>/dev/null; then
+  ufw disable || true
+  [ -f "$BACKUP_DIR"/ufw.conf* ] && cp -a "$BACKUP_DIR"/ufw.conf* /etc/ufw/ufw.conf || true
+  [ -f "$BACKUP_DIR"/user.rules* ] && cp -a "$BACKUP_DIR"/user.rules* /etc/ufw/user.rules || true
+  ufw enable || true
+fi
+
+# Stop and disable web servers installed by Hotbox
+if command -v systemctl &>/dev/null; then
+  systemctl stop nginx || true
+  systemctl disable nginx || true
+  systemctl stop apache2 || true
+  systemctl disable apache2 || true
+  systemctl stop httpd || true
+  systemctl disable httpd || true
+fi
+
+# Optionally stop/disable fail2ban and auditd
+if command -v systemctl &>/dev/null; then
+  systemctl stop fail2ban || true
+  systemctl disable fail2ban || true
+  systemctl stop auditd || true
+  systemctl disable auditd || true
+fi
+
+# C2 cleanup: knockd, rsyslog drop-ins, nginx proxy/fronting, LD_PRELOAD hiding, tc, iptables DNAT, systemd persistence
+if command -v systemctl &>/dev/null; then
+  systemctl stop knockd || true
+  systemctl disable knockd || true
+fi
+[ -f /etc/knockd.conf ] && rm -f /etc/knockd.conf || true
+
+# Remove rsyslog drop-in rules for C2 suppression and restart
+if [ -d /etc/rsyslog.d ]; then
+  rm -f /etc/rsyslog.d/99-hotbox-c2-*.conf || true
+  if command -v systemctl &>/dev/null; then systemctl restart rsyslog 2>/dev/null || true; fi
+fi
+
+# Remove nginx C2 configs and reload
+if [ -d /etc/nginx/conf.d ]; then
+  rm -f /etc/nginx/conf.d/c2_proxy.conf /etc/nginx/conf.d/fronting.conf || true
+  if command -v systemctl &>/dev/null; then systemctl reload nginx || true; fi
+fi
+
+# Remove LD_PRELOAD hiding
+if [ -f /etc/ld.so.preload ]; then
+  sed -i '\|/usr/local/lib/libhideproc.so|d' /etc/ld.so.preload || true
+fi
+rm -f /usr/local/lib/libhideproc.so /usr/local/lib/libhideproc.so.c || true
+
+# Remove traffic shaping (tc)
+if command -v tc &>/dev/null; then
+  IFACE=$(ip route show default 2>/dev/null | awk '/default/ {print $5; exit}')
+  IFACE=${IFACE:-eth0}
+  tc qdisc del dev "$IFACE" root 2>/dev/null || true
+fi
+
+# Remove iptables DNAT rules added by Hotbox (with comment HOTBOX-C2-DNAT-*)
+if command -v iptables &>/dev/null; then
+  iptables -t nat -S PREROUTING 2>/dev/null | grep 'HOTBOX-C2-DNAT-' | sed 's/^-A /-D /' | while read -r RULE; do
+    iptables -t nat $RULE 2>/dev/null || true
+  done
+fi
+
+# Remove C2 persistence unit
+if command -v systemctl &>/dev/null; then
+  systemctl disable --now c2-persist.service 2>/dev/null || true
+  rm -f /etc/systemd/system/c2-persist.service || true
+  systemctl daemon-reload || true
+fi
+
+# Remove stager hosting directory if created
+rm -rf /var/www/html/stagers 2>/dev/null || true
+
+# Destroy ipset sets created by Hotbox blocklists
+if command -v ipset &>/dev/null; then
+  ipset destroy spamhaus-drop 2>/dev/null || true
+  ipset destroy et-blocks 2>/dev/null || true
+fi
+
+echo "Rollback complete."
+EOF
+
+  chmod +x "$ROLLBACK_SCRIPT"
+  log "Created rollback script at $ROLLBACK_SCRIPT"
+}
+
+
+
+detect_service_name() {
+  # Map service names per distro
+  # For apache: apache2 (Debian), httpd (RHEL)
+  if [[ "$DISTRO_ID" =~ (ubuntu|debian|kali|parrot) ]]; then
+    APACHE_SERVICE="apache2"
+    IPTABLES_SERVICE="iptables"
+  elif [[ "$DISTRO_ID" =~ (centos|rhel|fedora|amazon) ]]; then
+    APACHE_SERVICE="httpd"
+    IPTABLES_SERVICE="iptables"
+  elif [[ "$DISTRO_ID" =~ (arch|manjaro) ]]; then
+    APACHE_SERVICE="httpd"
+    IPTABLES_SERVICE="iptables"
+  else
+    APACHE_SERVICE="apache2"
+    IPTABLES_SERVICE="iptables"
+  fi
+}
+
+setup_firewall_iptables() {
+  log "Configuring iptables firewall..."
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would flush and configure iptables rules."
+    return
+  fi
+
+  # Flush existing rules
+  run_cmd iptables -F
+  run_cmd iptables -X
+  run_cmd iptables -Z
+
+  # Default policy to DROP
+  run_cmd iptables -P INPUT DROP
+  run_cmd iptables -P FORWARD DROP
+  run_cmd iptables -P OUTPUT ACCEPT
+
+  # Accept localhost traffic
+  run_cmd iptables -A INPUT -i lo -j ACCEPT
+
+  # Allow established connections
+  run_cmd iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+
+  # Allow SSH from allowed IP only
+  if [ -n "$SSH_ALLOWED_IP" ]; then
+  run_cmd iptables -A INPUT -p tcp -s "$SSH_ALLOWED_IP" --dport 22 -j ACCEPT
+  else
+    # If no IP provided, allow SSH from anywhere (not recommended)
+  run_cmd iptables -A INPUT -p tcp --dport 22 -j ACCEPT
+  fi
+
+  # Allow C2 port only when in C2 or Both mode, optionally localhost only
+  if [[ "${SERVER_MODE:-}" == "c2" || "${SERVER_MODE:-}" == "both" ]]; then
+    if [ "$C2_LOCALONLY" = "yes" ]; then
+  run_cmd iptables -A INPUT -p tcp -s 127.0.0.1 --dport "$C2_PORT" -j ACCEPT
+    else
+  run_cmd iptables -A INPUT -p tcp --dport "$C2_PORT" -j ACCEPT
+    fi
+  fi
+
+  # Allow HTTP/HTTPS if web servers installed
+  if [[ "$INSTALL_NGINX" == "yes" || "$INSTALL_APACHE" == "yes" ]]; then
+  run_cmd iptables -A INPUT -p tcp --dport 80 -j ACCEPT
+  run_cmd iptables -A INPUT -p tcp --dport 443 -j ACCEPT
+  fi
+
+  # IPv6 rules if enabled and ip6tables present
+  if [ "$IPV6_ENABLED" = "yes" ] && command -v ip6tables &>/dev/null; then
+  run_cmd ip6tables -F
+  run_cmd ip6tables -X
+  run_cmd ip6tables -Z
+  run_cmd ip6tables -P INPUT DROP
+  run_cmd ip6tables -P FORWARD DROP
+  run_cmd ip6tables -P OUTPUT ACCEPT
+  run_cmd ip6tables -A INPUT -i lo -j ACCEPT
+  run_cmd ip6tables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    # IPv6 SSH rule: only source-match if SSH_ALLOWED_IP is IPv6; otherwise allow 22/tcp broadly for IPv6
+    if [ -n "$SSH_ALLOWED_IP" ] && [[ "$SSH_ALLOWED_IP" == *:* ]]; then
+  run_cmd ip6tables -A INPUT -p tcp -s "$SSH_ALLOWED_IP" --dport 22 -j ACCEPT
+    else
+      log "[WARN] SSH_ALLOWED_IP is not IPv6; allowing IPv6 SSH from any source to avoid ip6tables error."
+  run_cmd ip6tables -A INPUT -p tcp --dport 22 -j ACCEPT
+    fi
+    # Allow C2 port only in c2/both modes
+    if [[ "${SERVER_MODE:-}" == "c2" || "${SERVER_MODE:-}" == "both" ]]; then
+      if [ "$C2_LOCALONLY" = "yes" ]; then
+  run_cmd ip6tables -A INPUT -p tcp -s ::1 --dport "$C2_PORT" -j ACCEPT
+      else
+  run_cmd ip6tables -A INPUT -p tcp --dport "$C2_PORT" -j ACCEPT
+      fi
+    fi
+    if [[ "$INSTALL_NGINX" == "yes" || "$INSTALL_APACHE" == "yes" ]]; then
+  run_cmd ip6tables -A INPUT -p tcp --dport 80 -j ACCEPT
+  run_cmd ip6tables -A INPUT -p tcp --dport 443 -j ACCEPT
+    fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would save ip6tables rules to /etc/iptables/rules.v6"
+  else
+    mkdir -p /etc/iptables || true
+    ip6tables-save > /etc/iptables/rules.v6
+  fi
+    log "ip6tables configured and saved."
+  else
+    if [ "$IPV6_ENABLED" = "yes" ]; then
+      log "[WARN] ip6tables not found; skipping IPv6 firewall configuration."
+    fi
+  fi
+
+  # Save iptables rules persistently
+  case "$PKG_MGR" in
+    apt)
+      if [ "$DRY_RUN" -eq 1 ]; then
+        echo "[DRY-RUN] Would save iptables rules to /etc/iptables/rules.v4"
+      else
+        mkdir -p /etc/iptables || true
+        iptables-save > /etc/iptables/rules.v4
+      fi
+      ;;
+    yum|dnf)
+      if [ "$DRY_RUN" -eq 1 ]; then
+        echo "[DRY-RUN] Would save iptables rules to /etc/sysconfig/iptables"
+      else
+        mkdir -p /etc/sysconfig || true
+        service iptables save || iptables-save > /etc/sysconfig/iptables
+      fi
+      ;;
+    pacman)
+      if [ "$DRY_RUN" -eq 1 ]; then
+        echo "[DRY-RUN] Would save iptables rules to /etc/iptables/iptables.rules"
+      else
+        mkdir -p /etc/iptables || true
+        iptables-save > /etc/iptables/iptables.rules
+      fi
+      ;;
+    zypper)
+      if [ "$DRY_RUN" -eq 1 ]; then
+        echo "[DRY-RUN] Would save iptables rules to /etc/sysconfig/iptables"
+      else
+        mkdir -p /etc/sysconfig || true
+        iptables-save > /etc/sysconfig/iptables
+      fi
+      ;;
+    *)
+      ;;
+  esac
+
+  # Ensure persistence across reboots by installing/enabling services per distro
+  ensure_iptables_persistence
+
+  log "iptables configured and saved."
+}
+
+# Cross-distro iptables persistence installer/enabler
+ensure_iptables_persistence() {
+  # Only applicable to iptables backend
+  if [ "$FIREWALL_BACKEND" != "iptables" ]; then
+    return
+  fi
+
+  case "$PKG_MGR" in
+    apt)
+      # iptables-persistent loads /etc/iptables/rules.v4 and rules.v6 on boot
+      if dpkg -s iptables-persistent >/dev/null 2>&1; then
+        log "iptables-persistent already installed."
+      else
+        if [ "$DRY_RUN" -eq 1 ]; then
+          echo "[DRY-RUN] Would install iptables-persistent and enable netfilter-persistent"
+        else
+          run_cmd env DEBIAN_FRONTEND=noninteractive apt-get install -y iptables-persistent
+        fi
+      fi
+      ;;
+    dnf|yum)
+      # iptables-services provides iptables service and /etc/sysconfig/iptables
+      if rpm -q iptables-services >/dev/null 2>&1; then
+        log "iptables-services already installed."
+      else
+        install_packages iptables-services || true
+      fi
+      # enable and start service if present
+      if systemctl list-unit-files | grep -q '^iptables\.service'; then
+  safe_systemctl enable iptables
+  safe_systemctl start iptables
+      fi
+      ;;
+    pacman)
+      # Arch uses iptables package with systemd units iptables/ip6tables
+      if ! pacman -Q iptables >/dev/null 2>&1; then
+        install_packages iptables || true
+      fi
+      if systemctl list-unit-files | grep -q '^iptables\.service'; then
+  safe_systemctl enable iptables
+  safe_systemctl start iptables
+      fi
+      if [ -f /etc/iptables/ip6tables.rules ] && systemctl list-unit-files | grep -q '^ip6tables\.service'; then
+  safe_systemctl enable ip6tables
+  safe_systemctl start ip6tables
+      fi
+      ;;
+    zypper)
+      # On SUSE, iptables package provides service on some versions; prefer enabling if available
+      if ! rpm -q iptables >/dev/null 2>&1; then
+        install_packages iptables || true
+      fi
+      if systemctl list-unit-files | grep -q '^iptables\.service'; then
+  safe_systemctl enable iptables
+  safe_systemctl start iptables
+      else
+        log "[INFO] iptables.service not found. Rules saved; ensure your distro loads /etc/sysconfig/iptables at boot."
+      fi
+      ;;
+    *)
+      log "[INFO] Skipping iptables persistence setup for unsupported package manager: $PKG_MGR"
+      ;;
+  esac
+}
+
+setup_firewall_ufw() {
+  log "Configuring UFW firewall..."
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would configure UFW rules."
+    return
+  fi
+
+  run_cmd ufw default deny incoming
+  run_cmd ufw default allow outgoing
+
+  # Allow SSH from allowed IP only
+  if [ -n "$SSH_ALLOWED_IP" ]; then
+  run_cmd ufw allow from $SSH_ALLOWED_IP to any port 22 proto tcp
+  else
+  run_cmd ufw allow 22/tcp
+  fi
+
+  # Allow C2 port, optionally localhost only
+  if [ "$C2_LOCALONLY" = "yes" ]; then
+  run_cmd ufw allow from 127.0.0.1 to any port "$C2_PORT" proto tcp
+  else
+  run_cmd ufw allow "$C2_PORT"/tcp
+  fi
+
+  # Allow HTTP/HTTPS if web servers installed
+  if [[ "$INSTALL_NGINX" == "yes" || "$INSTALL_APACHE" == "yes" ]]; then
+  run_cmd ufw allow 80/tcp
+  run_cmd ufw allow 443/tcp
+  fi
+
+  # Enable/disable IPv6 in UFW config when file exists
+  if [ -f /etc/ufw/ufw.conf ]; then
+    if [ "$IPV6_ENABLED" = "yes" ]; then
+  if [ "$DRY_RUN" -eq 1 ]; then echo "[DRY-RUN] Would enable IPv6 in /etc/ufw/ufw.conf"; else sed -i 's/^IPV6=.*/IPV6=yes/' /etc/ufw/ufw.conf; fi
+    else
+  if [ "$DRY_RUN" -eq 1 ]; then echo "[DRY-RUN] Would disable IPv6 in /etc/ufw/ufw.conf"; else sed -i 's/^IPV6=.*/IPV6=no/' /etc/ufw/ufw.conf; fi
+    fi
+  else
+    log "[WARN] /etc/ufw/ufw.conf not found; skipping UFW IPv6 toggle."
+  fi
+
+  run_cmd ufw --force enable
+
+  log "UFW configured and enabled."
+}
+
+setup_firewall() {
+  if [ "$FIREWALL_BACKEND" = "iptables" ]; then
+    setup_firewall_iptables
+  else
+    setup_firewall_ufw
+  fi
+}
+
+
+install_webservers() {
+  log "Installing selected web servers..."
+
+  local pkgs=()
+
+  # Track service names for later use outside function
+  NGINX_SERVICE=""
+  APACHE_SERVICE=""
+
+  # Select nginx package and service name per distro
+  if [ "$INSTALL_NGINX" = "yes" ]; then
+    if [[ "$PKG_MGR" == "apt" ]]; then
+      pkgs+=("nginx")
+      NGINX_SERVICE="nginx"
+    elif [[ "$PKG_MGR" == "dnf" || "$PKG_MGR" == "yum" ]]; then
+      if grep -qi fedora /etc/os-release; then
+        pkgs+=("nginx-core")
+      else
+        pkgs+=("nginx")
+      fi
+      NGINX_SERVICE="nginx"
+    elif [[ "$PKG_MGR" == "pacman" ]]; then
+      pkgs+=("nginx")
+      NGINX_SERVICE="nginx"
+    else
+      pkgs+=("nginx")  # fallback default
+      NGINX_SERVICE="nginx"
+    fi
+  fi
+
+  # Select apache package and service name per distro
+  if [ "$INSTALL_APACHE" = "yes" ]; then
+    if [[ "$PKG_MGR" == "apt" ]]; then
+      pkgs+=("apache2")
+      APACHE_SERVICE="apache2"
+    else
+      pkgs+=("httpd")
+      APACHE_SERVICE="httpd"
+    fi
+  fi
+
+  if [ "${#pkgs[@]}" -eq 0 ]; then
+    log "No web servers selected for installation."
+    return
+  fi
+
+  # Install all selected packages
+  install_packages "${pkgs[@]}"
+
+  # Reload systemd to pick up new service files
+  safe_systemctl daemon-reload
+
+  # If both web servers selected, change Apache to 8080 BEFORE starting services to avoid port 80 conflicts
+  if [ "$INSTALL_NGINX" = "yes" ] && [ "$INSTALL_APACHE" = "yes" ]; then
+    if [[ "$PKG_MGR" == "apt" ]]; then
+      APACHE_CONF="/etc/apache2/ports.conf"
+    else
+      APACHE_CONF="/etc/httpd/conf/httpd.conf"
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[DRY-RUN] Would run: sed -i 's/^Listen 80/Listen 8080/' $APACHE_CONF"
+    else
+      sed -i 's/^Listen 80/Listen 8080/' "$APACHE_CONF" || log "[ERROR] Failed to change Apache port in $APACHE_CONF"
+      log "Apache configured to listen on port 8080"
+    fi
+  fi
+
+  # Verify nginx installation and start service (start nginx first)
+  if [ "$INSTALL_NGINX" = "yes" ]; then
+    if ! command -v nginx >/dev/null 2>&1; then
+      echo "[ERROR] nginx binary not found after installation."
+      return 1
+    fi
+    enable_and_start_service "$NGINX_SERVICE"
+  fi
+
+  # Start apache service (will already be on 8080 if both were selected)
+  if [ "$INSTALL_APACHE" = "yes" ]; then
+    enable_and_start_service "$APACHE_SERVICE"
+  fi
+}
+
+detect_tls_certs() {
+  # Detect existing TLS certificates for Apache and Nginx, return "yes" or "no"
+  local certs_found="no"
+  APACHE_SSL_CONF=""
+  NGINX_SSL_CONF=""
+  APACHE_CERT=""
+  APACHE_KEY=""
+  NGINX_CERT=""
+  NGINX_KEY=""
+
+  if [ "$INSTALL_APACHE" = "yes" ]; then
+    local apache_ssl_files=(
+      "/etc/apache2/sites-enabled/default-ssl.conf"
+      "/etc/apache2/sites-available/default-ssl.conf"
+      "/etc/httpd/conf.d/ssl.conf"
+    )
+    for f in "${apache_ssl_files[@]}"; do
+      if [ -f "$f" ]; then
+        APACHE_SSL_CONF="$f"
+        break
+      fi
+    done
+    if [ -n "$APACHE_SSL_CONF" ]; then
+      APACHE_CERT=$(grep -i "SSLCertificateFile" "$APACHE_SSL_CONF" | awk '{print $2}' | head -n1 || true)
+      APACHE_KEY=$(grep -i "SSLCertificateKeyFile" "$APACHE_SSL_CONF" | awk '{print $2}' | head -n1 || true)
+      if [[ -f "$APACHE_CERT" && -f "$APACHE_KEY" ]]; then
+        certs_found="yes"
+      fi
+    fi
+  fi
+
+  if [ "$INSTALL_NGINX" = "yes" ]; then
+    local nginx_ssl_conf="/etc/nginx/snippets/self-signed.conf"
+    if [ -f "$nginx_ssl_conf" ]; then
+      NGINX_SSL_CONF="$nginx_ssl_conf"
+      NGINX_CERT=$(grep -i "ssl_certificate " "$NGINX_SSL_CONF" | awk '{print $2}' | tr -d ';' || true)
+      NGINX_KEY=$(grep -i "ssl_certificate_key " "$NGINX_SSL_CONF" | awk '{print $2}' | tr -d ';' || true)
+      if [[ -f "$NGINX_CERT" && -f "$NGINX_KEY" ]]; then
+        certs_found="yes"
+      fi
+    else
+      for f in /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*; do
+        if [ -f "$f" ]; then
+          NGINX_CERT=$(grep -i "ssl_certificate " "$f" | awk '{print $2}' | tr -d ';' || true)
+          NGINX_KEY=$(grep -i "ssl_certificate_key " "$f" | awk '{print $2}' | tr -d ';' || true)
+          if [[ -f "$NGINX_CERT" && -f "$NGINX_KEY" ]]; then
+            NGINX_SSL_CONF="$f"
+            certs_found="yes"
+            break
+          fi
+        fi
+      done
+    fi
+  fi
+
+  echo "$certs_found"
+}
+
+ensure_apache_servername() {
+  # Suppress AH00558 by setting a global ServerName
+  local srvname=""
+  if hostname -f >/dev/null 2>&1; then
+    srvname=$(hostname -f)
+  fi
+  # If hostname -f is localhost-like, prefer 127.0.1.1 on Debian or localhost
+  if [[ -z "$srvname" || "$srvname" =~ ^(localhost|localhost\..*|ip6-.*|ip6-localhost)$ ]]; then
+    if [[ "$PKG_MGR" == "apt" ]]; then
+      srvname="127.0.1.1"
+    else
+      srvname="localhost"
+    fi
+  fi
+
+  if [[ "$PKG_MGR" == "apt" ]]; then
+    local sn_conf="/etc/apache2/conf-available/hotbox-servername.conf"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[DRY-RUN] Would write ServerName $srvname to $sn_conf and enable it"
+    else
+      echo "ServerName $srvname" > "$sn_conf"
+      run_cmd a2enconf hotbox-servername || true
+    fi
+  else
+    local httpd_conf="/etc/httpd/conf/httpd.conf"
+    if [ -f "$httpd_conf" ]; then
+      if [ "$DRY_RUN" -eq 1 ]; then
+        echo "[DRY-RUN] Would ensure 'ServerName $srvname' exists in $httpd_conf"
+      else
+        grep -q '^ServerName ' "$httpd_conf" 2>/dev/null || echo "ServerName $srvname" >> "$httpd_conf"
+      fi
+    fi
+  fi
+}
+
+configure_tls_strong() {
+  log "Applying strong TLS/SSL configuration..."
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would configure strong TLS for selected web servers."
+    return
+  fi
+
+  local TLS_CONF_SNIPPET_APACHE="
+SSLProtocol -all +TLSv1.2 +TLSv1.3
+SSLCipherSuite HIGH:!aNULL:!MD5:!3DES
+SSLHonorCipherOrder on
+"
+
+  local TLS_CONF_SNIPPET_NGINX="
+ssl_protocols TLSv1.2 TLSv1.3;
+ssl_ciphers 'HIGH:!aNULL:!MD5:!3DES';
+ssl_prefer_server_ciphers on;
+"
+
+  if [ "$INSTALL_APACHE" = "yes" ]; then
+    local apache_ssl_conf=""
+
+    if [[ "$PKG_MGR" == "apt" ]]; then
+      apache_ssl_conf="/etc/apache2/sites-available/default-ssl.conf"
+      run_cmd a2enmod ssl
+    else
+      if [ -f /etc/httpd/conf.d/ssl.conf ]; then
+        apache_ssl_conf="/etc/httpd/conf.d/ssl.conf"
+      else
+        apache_ssl_conf="/etc/httpd/conf.d/ssl.conf"  # fallback
+      fi
+    fi
+
+    if [ ! -f "$apache_ssl_conf" ]; then
+      echo "[WARNING] Apache SSL config file not found, skipping Apache TLS configuration." >&2
+    else
+      backup_file "$apache_ssl_conf"
+
+      if [ "$DRY_RUN" -eq 1 ]; then
+        if ! grep -q "SSLProtocol" "$apache_ssl_conf" 2>/dev/null; then
+          echo "[DRY-RUN] Would append TLS config to $apache_ssl_conf: $TLS_CONF_SNIPPET_APACHE"
+        else
+          echo "[DRY-RUN] Would run: sed -i '/SSLProtocol/c\\$TLS_CONF_SNIPPET_APACHE' $apache_ssl_conf"
+        fi
+        if [[ "$PKG_MGR" == "apt" ]]; then
+          echo "[DRY-RUN] Would run: a2ensite default-ssl"
+        fi
+        echo "[DRY-RUN] Would run: systemctl restart $APACHE_SERVICE"
+      else
+        # Ensure ServerName to avoid noisy AH00558
+        ensure_apache_servername
+        # Remove old TLS config lines to avoid duplicates
+        sed -i '/SSLProtocol/d;/SSLCipherSuite/d;/SSLHonorCipherOrder/d' "$apache_ssl_conf" || log "[ERROR] Failed to clean old TLS config in $apache_ssl_conf"
+        echo "$TLS_CONF_SNIPPET_APACHE" >> "$apache_ssl_conf" || log "[ERROR] Failed to append TLS config to $apache_ssl_conf"
+        # Test config before reload
+        if ! apachectl configtest; then
+          log "[ERROR] Apache config test failed after TLS config change. Aborting reload."
+        else
+          if [[ "$PKG_MGR" == "apt" ]]; then
+            run_cmd a2ensite default-ssl
+          fi
+          safe_systemctl restart "$APACHE_SERVICE"
+          log "Strong TLS configured for Apache."
+        fi
+      fi
+    fi
+  fi
+
+  if [ "$INSTALL_NGINX" = "yes" ]; then
+    local default_site_conf="/etc/nginx/sites-available/default"
+    if [ ! -f "$default_site_conf" ]; then
+      default_site_conf="/etc/nginx/nginx.conf"
+    fi
+    backup_file "$default_site_conf"
+
+    # Write TLS parameters to conf.d to avoid duplicate includes per server
+    local ssl_params_file="/etc/nginx/conf.d/hotbox-ssl-params.conf"
+    backup_file "$ssl_params_file"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[DRY-RUN] Would write TLS params to $ssl_params_file"
+    else
+      mkdir -p /etc/nginx/conf.d
+      echo "$TLS_CONF_SNIPPET_NGINX" > "$ssl_params_file" || log "[ERROR] Failed to write TLS params to $ssl_params_file"
+    fi
+
+    # Clean any old snippet includes that may duplicate TLS directives
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[DRY-RUN] Would remove any 'include snippets/self-signed.conf;' lines from $default_site_conf"
+    else
+      sed -i '/include snippets\/self-signed.conf;/d' "$default_site_conf" || true
+    fi
+
+    # Ensure listen 443 ssl and certificate paths exist once in the first server block
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[DRY-RUN] Would ensure 'listen 443 ssl;' exists in $default_site_conf"
+      echo "[DRY-RUN] Would ensure ssl_certificate and ssl_certificate_key are set to /etc/ssl/nginx/server.crt/key"
+    else
+      if ! grep -q 'listen 443 ssl' "$default_site_conf"; then
+        sed -i "/server {/a \\  listen 443 ssl;" "$default_site_conf" || log "[ERROR] Failed to add listen 443 ssl to $default_site_conf"
+      fi
+      if ! grep -q '^\s*ssl_certificate\s' "$default_site_conf"; then
+        sed -i "/server {/a \\  ssl_certificate /etc/ssl/nginx/server.crt;\\n\\  ssl_certificate_key /etc/ssl/nginx/server.key;" "$default_site_conf" || log "[ERROR] Failed to add ssl certificate paths to $default_site_conf"
+      fi
+    fi
+
+    # Test config before reload
+    if ! nginx -t; then
+      log "[ERROR] Nginx config test failed after TLS config change. Aborting reload."
+    else
+      safe_systemctl restart "$NGINX_SERVICE"
+      log "Strong TLS configured for Nginx."
+    fi
+  fi
+
+}
+
+
+
+create_self_signed_if_missing() {
+  log "Checking for existing TLS certificates..."
+
+  local certs_exist
+  certs_exist=$(detect_tls_certs)
+
+  if [ "$certs_exist" == "yes" ]; then
+    echo "Existing TLS/SSL certificates detected."
+    read -rp "Do you want to overwrite existing certificates with a new self-signed certificate? [no]: " ans
+    ans=${ans,,}
+    if [[ "$ans" =~ ^(yes|y)$ ]]; then
+      # Backup existing certs handled earlier
+      if [ "$INSTALL_APACHE" = "yes" ]; then
+        create_self_signed_cert "/etc/ssl/apache"
+        APACHE_CERT_PATH="/etc/ssl/apache/server.crt"
+        APACHE_KEY_PATH="/etc/ssl/apache/server.key"
+        if [[ "$PKG_MGR" == "apt" ]]; then
+          APACHE_SSL_CONF="/etc/apache2/sites-available/default-ssl.conf"
+        else
+          APACHE_SSL_CONF="/etc/httpd/conf.d/ssl.conf"
+        fi
+        if [ -f "$APACHE_SSL_CONF" ]; then
+          sed -i '/SSLCertificateFile/d;/SSLCertificateKeyFile/d' "$APACHE_SSL_CONF" || log "[ERROR] Failed to clean old cert lines in $APACHE_SSL_CONF"
+          echo "SSLCertificateFile $APACHE_CERT_PATH" >> "$APACHE_SSL_CONF"
+          echo "SSLCertificateKeyFile $APACHE_KEY_PATH" >> "$APACHE_SSL_CONF"
+          apachectl configtest || { log "[ERROR] Apache config test failed after cert update. Aborting reload."; return 1; }
+          safe_systemctl reload "$APACHE_SERVICE" || log "[ERROR] Failed to reload $APACHE_SERVICE after cert update."
+        else
+          log "[ERROR] Apache SSL config not found for cert integration."
+        fi
+      fi
+      if [ "$INSTALL_NGINX" = "yes" ]; then
+        create_self_signed_cert "/etc/ssl/nginx"
+        NGINX_CERT_PATH="/etc/ssl/nginx/server.crt"
+        NGINX_KEY_PATH="/etc/ssl/nginx/server.key"
+        NGINX_CONF="/etc/nginx/sites-available/default"
+        if [ ! -f "$NGINX_CONF" ]; then
+          NGINX_CONF="/etc/nginx/nginx.conf"
+        fi
+        if [ -f "$NGINX_CONF" ]; then
+          sed -i '/ssl_certificate /d;/ssl_certificate_key /d' "$NGINX_CONF" || log "[ERROR] Failed to clean old cert lines in $NGINX_CONF"
+          echo "    ssl_certificate $NGINX_CERT_PATH;" >> "$NGINX_CONF"
+          echo "    ssl_certificate_key $NGINX_KEY_PATH;" >> "$NGINX_CONF"
+          nginx -t || { log "[ERROR] Nginx config test failed after cert update. Aborting reload."; return 1; }
+          safe_systemctl reload "$NGINX_SERVICE" || log "[ERROR] Failed to reload $NGINX_SERVICE after cert update."
+        else
+          log "[ERROR] Nginx config not found for cert integration."
+        fi
+      fi
+    else
+      log "Skipping certificate overwrite."
+    fi
+  else
+    log "No TLS certificates found, creating self-signed certificates."
+    if [ "$INSTALL_APACHE" = "yes" ]; then
+      # Ensure Apache has a ServerName to avoid AH00558 during config test
+      ensure_apache_servername || true
+      create_self_signed_cert "/etc/ssl/apache"
+      APACHE_CERT_PATH="/etc/ssl/apache/server.crt"
+      APACHE_KEY_PATH="/etc/ssl/apache/server.key"
+      if [[ "$PKG_MGR" == "apt" ]]; then
+        APACHE_SSL_CONF="/etc/apache2/sites-available/default-ssl.conf"
+      else
+        APACHE_SSL_CONF="/etc/httpd/conf.d/ssl.conf"
+      fi
+      if [ -f "$APACHE_SSL_CONF" ]; then
+        sed -i '/SSLCertificateFile/d;/SSLCertificateKeyFile/d' "$APACHE_SSL_CONF" || log "[ERROR] Failed to clean old cert lines in $APACHE_SSL_CONF"
+        echo "SSLCertificateFile $APACHE_CERT_PATH" >> "$APACHE_SSL_CONF"
+        echo "SSLCertificateKeyFile $APACHE_KEY_PATH" >> "$APACHE_SSL_CONF"
+        apachectl configtest || { log "[ERROR] Apache config test failed after cert update. Aborting reload."; return 1; }
+  safe_systemctl reload "$APACHE_SERVICE" || log "[ERROR] Failed to reload $APACHE_SERVICE after cert update."
+      else
+        log "[ERROR] Apache SSL config not found for cert integration."
+      fi
+    fi
+    if [ "$INSTALL_NGINX" = "yes" ]; then
+      create_self_signed_cert "/etc/ssl/nginx"
+      NGINX_CERT_PATH="/etc/ssl/nginx/server.crt"
+      NGINX_KEY_PATH="/etc/ssl/nginx/server.key"
+      NGINX_CONF="/etc/nginx/sites-available/default"
+      if [ ! -f "$NGINX_CONF" ]; then
+        NGINX_CONF="/etc/nginx/nginx.conf"
+      fi
+      if [ -f "$NGINX_CONF" ]; then
+        # Remove any existing certificate lines to avoid duplicates
+        sed -i '/ssl_certificate_key /d' "$NGINX_CONF" || true
+        sed -i '/ssl_certificate /d' "$NGINX_CONF" || true
+        # Insert cert paths inside the first server block
+        if grep -q 'server {' "$NGINX_CONF"; then
+          sed -i "/server {/a \\  ssl_certificate $NGINX_CERT_PATH;\\n\\  ssl_certificate_key $NGINX_KEY_PATH;" "$NGINX_CONF" || log "[ERROR] Failed to insert certificate lines into $NGINX_CONF"
+        else
+          log "[WARN] No server block found in $NGINX_CONF; skipping inline cert insertion. Ensure your site config sets ssl_certificate and key."
+        fi
+        if ! nginx -t; then
+          log "[ERROR] Nginx config test failed after cert update. Aborting reload."; return 1;
+        fi
+        safe_systemctl reload "$NGINX_SERVICE" || log "[ERROR] Failed to reload $NGINX_SERVICE after cert update."
+      else
+        log "[ERROR] Nginx config not found for cert integration."
+      fi
+    fi
+  fi
+}
+
+setup_fail2ban() {
+  log "Installing and configuring Fail2ban..."
+
+  install_packages fail2ban
+
+  # Basic jail.local for SSH
+  local jail_local="/etc/fail2ban/jail.local"
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would create Fail2ban jail.local with ban time=$FAIL2BAN_BANTIME, max retry=$FAIL2BAN_MAXRETRY"
+    return
+  fi
+
+  cat > "$jail_local" <<EOF
+[DEFAULT]
+bantime = $FAIL2BAN_BANTIME
+maxretry = $FAIL2BAN_MAXRETRY
+
+[sshd]
+enabled = true
+EOF
+
+  enable_and_start_service fail2ban
+
+  log "Fail2ban configured."
+}
+
+setup_auditd() {
+  if [ "$ENABLE_AUDITD" = "yes" ]; then
+    log "Installing and enabling auditd..."
+    install_packages auditd
+    enable_and_start_service auditd
+  else
+    log "auditd not enabled."
+  fi
+}
+
+harden_tmp() {
+    # Check for running processes using /tmp before remount
+    if lsof +D /tmp 2>/dev/null | grep -q .; then
+      log "[WARNING] There are running processes using /tmp. Remounting may disrupt them."
+    fi
+  if [ "$ENABLE_TMP_HARDEN" = "yes" ]; then
+    log "Hardening /tmp mount options..."
+    backup_file /etc/fstab
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+      if mountpoint -q /tmp; then
+        echo "[DRY-RUN] Would run: mount -o remount,noexec,nosuid,nodev /tmp"
+        if grep -q " /tmp " /etc/fstab; then
+          echo "[DRY-RUN] Would run: sed -i 's|\\( /tmp .*defaults.*\\)|\\1,noexec,nosuid,nodev|' /etc/fstab"
+        else
+          echo "[DRY-RUN] Would append to /etc/fstab: tmpfs /tmp tmpfs defaults,noexec,nosuid,nodev 0 0"
+        fi
+      else
+        echo "[DRY-RUN] Would run: echo 'tmpfs /tmp tmpfs defaults,noexec,nosuid,nodev 0 0' >> /etc/fstab"
+        echo "[DRY-RUN] Would run: mount -t tmpfs -o defaults,noexec,nosuid,nodev tmpfs /tmp"
+      fi
+      return
+    fi
+
+    if mountpoint -q /tmp; then
+      # /tmp is a separate mount point, remount with options
+      if ! mount -o remount,noexec,nosuid,nodev /tmp; then
+        log "[ERROR] Failed to remount /tmp with secure options."; return 1; fi
+      # Update /etc/fstab for persistent mount options
+      if grep -q " /tmp " /etc/fstab; then
+        if ! sed -i 's|\( /tmp .*defaults.*\)|\1,noexec,nosuid,nodev|' /etc/fstab; then
+          log "[ERROR] Failed to update /etc/fstab for /tmp options."; return 1; fi
+      else
+        echo "tmpfs /tmp tmpfs defaults,noexec,nosuid,nodev 0 0" >> /etc/fstab
+      fi
+    else
+      # /tmp is not a separate mount, create tmpfs mount
+      if [ "$(ls -A /tmp)" ]; then
+        log "[WARNING] /tmp is not empty. Mounting tmpfs will hide existing files until next reboot."
+      fi
+      echo "tmpfs /tmp tmpfs defaults,noexec,nosuid,nodev 0 0" >> /etc/fstab
+      if ! mount -t tmpfs -o defaults,noexec,nosuid,nodev tmpfs /tmp; then
+        log "[ERROR] Failed to mount tmpfs on /tmp."; return 1; fi
+      log "/tmp mounted as tmpfs with secure options."
+    fi
+  else
+    log "/tmp hardening not enabled."
+  fi
+}
+
+apply_ip_blocklists() {
+  if [ "$ENABLE_BLOCKLISTS" = "yes" ]; then
+    log "Setting up IP blocklists..."
+
+    install_packages ipset curl
+
+    # Create ipset sets
+    run_cmd ipset create spamhaus-drop hash:net -exist
+    run_cmd ipset create et-blocks hash:net -exist
+
+    if [ "$ENABLE_SPAMHAUS" = "yes" ]; then
+      log "Downloading Spamhaus DROP list..."
+
+      if [ "$DRY_RUN" -eq 1 ]; then
+        echo "[DRY-RUN] Would download and add Spamhaus DROP list IPs."
+      else
+        local spamhaus_tmp="/tmp/spamhaus_drop.txt"
+        curl -sL https://www.spamhaus.org/drop/drop.lasso -o "$spamhaus_tmp"
+
+        # Validate file has IP addresses
+        if ! grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' "$spamhaus_tmp"; then
+          log "[ERROR] Spamhaus DROP list download failed or invalid content."
+        else
+          # Flush and add IPs
+          run_cmd ipset flush spamhaus-drop
+
+          count=0
+          while read -r ip; do
+            ip=${ip%% *}
+            if [[ -n "$ip" && "$ip" != \;* ]]; then
+              ipset add spamhaus-drop "$ip" || log "[WARN] Failed to add $ip to spamhaus-drop ipset"
+              count=$((count+1))
+            fi
+          done < "$spamhaus_tmp"
+          log "Spamhaus DROP list applied. Total IPs added: $count"
+        fi
+
+        rm -f "$spamhaus_tmp"
+      fi
+    fi
+
+    if [ "$ENABLE_ETBLOCKS" = "yes" ]; then
+      log "Downloading Emerging Threats IP blocklist..."
+
+      if [ "$DRY_RUN" -eq 1 ]; then
+        echo "[DRY-RUN] Would download and add Emerging Threats IP blocklist IPs."
+      else
+        local et_tmp="/tmp/et_blocks.txt"
+        curl -sL https://rules.emergingthreats.net/fwrules/emerging-Block-IPs.txt -o "$et_tmp"
+
+        if ! grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' "$et_tmp"; then
+          log "[ERROR] Emerging Threats blocklist download failed or invalid content."
+        else
+          run_cmd ipset flush et-blocks
+
+          count=0
+          while read -r ip; do
+            # skip comments
+            [[ "$ip" == \#* || -z "$ip" ]] && continue
+            ipset add et-blocks "$ip" || log "[WARN] Failed to add $ip to et-blocks ipset"
+            count=$((count+1))
+          done < "$et_tmp"
+          log "Emerging Threats blocklist applied. Total IPs added: $count"
+        fi
+
+        rm -f "$et_tmp"
+      fi
+    fi
+
+  else
+    log "IP blocklists not enabled."
+  fi
+}
+
+
+setup_patchme_purgeme() {
+  log "Configuring PatchMe and PurgeMe cron jobs..."
+
+  # Ensure crontab is available; install cron/cronie if missing
+  if ! command -v crontab >/dev/null 2>&1; then
+    case "$PKG_MGR" in
+      apt)
+        install_packages cron || true ;;
+      dnf|yum|pacman|zypper)
+        install_packages cronie || install_packages cron || true ;;
+      *)
+        log "[WARN] 'crontab' not found and package manager unknown; skipping PatchMe/PurgeMe setup." 
+        return
+        ;;
+    esac
+  fi
+
+  # Remove existing PatchMe and PurgeMe jobs to prevent duplicates and build combined crontab
+  local current_cron new_cron
+  current_cron=$(crontab -l 2>/dev/null | grep -v 'PatchMe' | grep -v 'PurgeMe' || true)
+  new_cron="$current_cron"
+
+  # PatchMe cron job (universal, from One-Liners repo)
+  if [ "$ENABLE_PATCHME" = "yes" ]; then
+    local patchme_cron="# PatchMe: System package updates and reboot (universal)"
+    patchme_cron+=$'\n'"$PATCHME_SCHEDULE bash -c '\''[ -f /etc/os-release ] && . /etc/os-release && case \"${ID,,}\" in ubuntu|debian|kali|parrot) apt-get update && apt-get upgrade -y ;; arch|blackarch) pacman -Syu --noconfirm ;; amzn) (command -v dnf && dnf -y upgrade || yum -y update) ;; fedora) dnf -y upgrade ;; centos|rhel) yum -y update ;; *) exit 1 ;; esac && reboot'\'''"
+    new_cron=$(printf "%s\n%s\n" "$new_cron" "$patchme_cron")
+  else
+    log "PatchMe cron job not enabled."
+  fi
+
+  # PurgeMe cron job (from One-Liners repo, 2AM daily by default)
+  if [ "$ENABLE_PURGEME" = "yes" ]; then
+    local purgeme_cron="# PurgeMe: Log cleanup (truncate .log files older than 2 days, logs to /var/log/log-cleanup.log)"
+    purgeme_cron+=$'\n'"$PURGEME_SCHEDULE find /var/log -type f -name '*.log' -mtime +2 -exec truncate -s 0 {} + > /var/log/log-cleanup.log 2>&1"
+    new_cron=$(printf "%s\n%s\n" "$new_cron" "$purgeme_cron")
+  else
+    log "PurgeMe cron job not enabled."
+  fi
+
+  # Ensure idempotency for c2-persist in case it was previously added in crontab
+  if command -v crontab >/dev/null 2>&1 && crontab -l 2>/dev/null | grep -q -- "--c2-persist"; then
+    new_cron=$(printf "%s\n" "$new_cron" | grep -v -- "--c2-persist" || true)
+  fi
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would remove any existing PatchMe/PurgeMe cron jobs."
+    echo "[DRY-RUN] New crontab would be:"
+    printf "%s\n" "$new_cron"
+  else
+    printf "%s\n" "$new_cron" | crontab -
+    if [ "$ENABLE_PATCHME" = "yes" ]; then log "PatchMe cron job added."; fi
+    if [ "$ENABLE_PURGEME" = "yes" ]; then log "PurgeMe cron job added."; fi
+  fi
+}
+ 
+# --- Advanced C2 Red Team Features ---
+
+# 1. Domain Fronting (Nginx)
+setup_domain_fronting() {
+  if [ "$C2_DOMAIN_FRONTING" = "yes" ]; then
+    install_packages nginx
+    local conf="/etc/nginx/conf.d/fronting.conf"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[DRY-RUN] Would write domain fronting nginx config to $conf"
+    else
+      cat > "$conf" <<EOF
+server {
+    listen 443 ssl;
+    server_name $C2_FRONT_DOMAIN;
+    ssl_certificate     $C2_TLS_CERT;
+    ssl_certificate_key $C2_TLS_KEY;
+    location / {
+        proxy_pass http://127.0.0.1:$C2_PORT;
+        proxy_set_header Host $C2_FRONT_DOMAIN;
+        proxy_set_header X-Real-IP \$remote_addr;
+    }
+}
+EOF
+  safe_systemctl restart nginx
+    fi
+    log "Domain fronting enabled for $C2_FRONT_DOMAIN -> 127.0.0.1:$C2_PORT"
+  fi
+}
+
+# 2. Proxy Relay (SOCKS/HTTP via socat)
+setup_proxy_relay() {
+  if [ "$C2_PROXY_RELAY" = "yes" ]; then
+    install_packages socat
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[DRY-RUN] Would start socat relay TCP-LISTEN:$C2_PROXY_PORT -> 127.0.0.1:$C2_PORT"
+    else
+      nohup socat TCP-LISTEN:$C2_PROXY_PORT,reuseaddr,fork TCP:127.0.0.1:$C2_PORT &
+    fi
+    log "SOCKS/HTTP proxy relay enabled on $C2_PROXY_PORT -> $C2_PORT"
+  fi
+}
+
+# 3. Advanced Process Hiding (LD_PRELOAD)
+setup_ld_preload_hiding() {
+  if [ "$C2_LD_PRELOAD_HIDE" = "yes" ]; then
+    local sofile="/usr/local/lib/libhideproc.so"
+    local src="${sofile}.c"
+    cat > "$src" <<'EOF'
+#include <dirent.h>
+#include <string.h>
+#include <dlfcn.h>
+typedef struct dirent *(*readdir_t)(DIR *);
+readdir_t orig_readdir;
+struct dirent *readdir(DIR *dirp) {
+  if (!orig_readdir) orig_readdir = (readdir_t)dlsym(RTLD_NEXT, "readdir");
+  struct dirent *d;
+  while ((d = orig_readdir(dirp))) {
+    if (strstr(d->d_name, "${C2_FAKE_PROCNAME:-c2}") == NULL) return d;
+  }
+  return NULL;
+}
+EOF
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[DRY-RUN] Would build $sofile and add to /etc/ld.so.preload"
+    else
+      gcc -shared -fPIC -o "$sofile" "$src" -ldl || true
+      if [ -f /etc/ld.so.preload ]; then
+        if ! grep -qx "$sofile" /etc/ld.so.preload; then
+          echo "$sofile" >> /etc/ld.so.preload
+        fi
+      else
+        echo "$sofile" > /etc/ld.so.preload
+      fi
+    fi
+    log "LD_PRELOAD process hiding enabled for $C2_FAKE_PROCNAME."
+  fi
+}
+
+# 4. Traffic Shaping/Throttling
+setup_traffic_shaping() {
+  if [ "$C2_TRAFFIC_SHAPING" = "yes" ]; then
+    # Ensure tc is available; install appropriate iproute package per distro
+    if ! command -v tc >/dev/null 2>&1; then
+      case "$PKG_MGR" in
+        apt) install_packages iproute2 || true ;;
+        dnf|yum) install_packages iproute || true ;;
+        pacman) install_packages iproute2 || true ;;
+        zypper) install_packages iproute2 || true ;;
+        *) install_packages iproute2 || true ;;
+      esac
+    fi
+    local iface
+    iface=$(ip route show default 2>/dev/null | awk '/default/ {print $5; exit}')
+    iface=${iface:-eth0}
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[DRY-RUN] Would configure tc tbf on $iface at $C2_SHAPE_RATE"
+    else
+      if tc qdisc show dev "$iface" | grep -q 'tbf'; then
+        tc qdisc replace dev "$iface" root tbf rate "$C2_SHAPE_RATE" burst 32kbit latency 400ms || true
+      else
+        tc qdisc add dev "$iface" root tbf rate "$C2_SHAPE_RATE" burst 32kbit latency 400ms || true
+      fi
+    fi
+    log "Traffic shaping enabled: $C2_SHAPE_RATE on $iface."
+  fi
+}
+
+# 5. Multi-Listener Support
+setup_multi_listener() {
+  if [ "$C2_MULTI_LISTENER" = "yes" ]; then
+    for port in $C2_LISTENER_PORTS; do
+      if [ "$DRY_RUN" -eq 1 ]; then
+        echo "[DRY-RUN] Would start socat listener on $port forwarding to $C2_PORT"
+      else
+        nohup socat TCP-LISTEN:$port,reuseaddr,fork TCP:127.0.0.1:$C2_PORT &
+      fi
+      log "Additional C2 listener started on $port -> $C2_PORT"
+    done
+  fi
+}
+
+# 6. Real SSL Certs (ACME)
+setup_acme_cert() {
+  if [ "$C2_ACME_CERT" = "yes" ]; then
+    install_packages certbot
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[DRY-RUN] Would obtain ACME cert for $C2_ACME_DOMAIN and set C2_TLS_CERT/KEY"
+    else
+      certbot certonly --standalone -d "$C2_ACME_DOMAIN" --register-unsafely-without-email --agree-tos --non-interactive
+      C2_TLS_CERT="/etc/letsencrypt/live/$C2_ACME_DOMAIN/fullchain.pem"
+      C2_TLS_KEY="/etc/letsencrypt/live/$C2_ACME_DOMAIN/privkey.pem"
+    fi
+    log "ACME/Let's Encrypt cert obtained for $C2_ACME_DOMAIN."
+  fi
+}
+
+# 7. Remote Logging/Alerting
+setup_remote_logging() {
+  if [ "$C2_REMOTE_LOGGING" = "yes" ]; then
+    local rhost="$C2_LOG_REMOTE_HOST"
+    local rport="$C2_LOG_REMOTE_PORT"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[DRY-RUN] Would append '*.* @$rhost:$rport' to /etc/rsyslog.conf and restart rsyslog"
+    else
+  echo "*.* @$rhost:$rport" >> /etc/rsyslog.conf
+  safe_systemctl restart rsyslog || true
+    fi
+    log "Remote syslog forwarding enabled to $rhost:$rport."
+  fi
+}
+
+# 8. Stager/Dropper Hosting
+setup_stager_hosting() {
+  if [ "$C2_STAGER_HOSTING" = "yes" ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[DRY-RUN] Would create /var/www/html/stagers and copy $(basename "$C2_STAGER_FILE")"
+    else
+      mkdir -p /var/www/html/stagers
+      cp "$C2_STAGER_FILE" /var/www/html/stagers/
+    fi
+    log "Stager hosted at /stagers/$(basename "$C2_STAGER_FILE")"
+  fi
+}
+
+# --- C2 Feature Implementations ---
+
+# 1. Port randomization
+randomize_c2_port() {
+  if [ "$C2_RANDOMIZE_PORT" = "yes" ]; then
+    C2_PORT=$((RANDOM % (C2_PORT_MAX - C2_PORT_MIN + 1) + C2_PORT_MIN))
+    log "C2 port randomized to $C2_PORT"
+  fi
+}
+
+# 2. Port knocking (simple knockd integration)
+setup_port_knocking() {
+  if [ "$C2_PORTKNOCKING" = "yes" ]; then
+    install_packages knockd
+    local knock_seq="$C2_KNOCK_SEQUENCE"
+    local knockd_conf="/etc/knockd.conf"
+    backup_file "$knockd_conf"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[DRY-RUN] Would write knockd config to $knockd_conf with sequence $knock_seq"
+    else
+      cat > "$knockd_conf" <<EOF
+[openC2]
+    sequence    = $knock_seq
+    seq_timeout = 5
+    command     = iptables -I INPUT -p tcp --dport $C2_PORT -j ACCEPT
+    tcpflags    = syn
+[closeC2]
+    sequence    = $(echo $knock_seq | awk -F, '{for(i=NF;i>=1;i--) printf $i (i>1?",":"\n") }')
+    seq_timeout = 5
+    command     = iptables -D INPUT -p tcp --dport $C2_PORT -j ACCEPT
+    tcpflags    = syn
+EOF
+      enable_and_start_service knockd
+    fi
+    log "Port knocking enabled for C2 port $C2_PORT (sequence: $knock_seq)"
+  fi
+}
+
+# 3. Process obfuscation (rename process in /proc/self/comm)
+obfuscate_c2_process() {
+  if [ "$C2_OBFUSCATE_PROCESS" = "yes" ] && [ -n "${C2_FAKE_PROCNAME:-}" ]; then
+    echo "$C2_FAKE_PROCNAME" > /proc/self/comm 2>/dev/null || true
+    log "Process name obfuscated to $C2_FAKE_PROCNAME (note: only works for some binaries)"
+  fi
+}
+
+# 4. Egress filtering (block all outbound except allowed)
+setup_egress_filtering() {
+  if [ "$C2_EGRESS_FILTER" = "yes" ]; then
+    if [ "$FIREWALL_BACKEND" = "iptables" ]; then
+      run_cmd iptables -P OUTPUT DROP
+      run_cmd iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+      run_cmd iptables -A OUTPUT -d 8.8.8.8 -j ACCEPT # Example: allow DNS
+      log "Egress filtering enabled (all outbound blocked except established and DNS)"
+    elif [ "$FIREWALL_BACKEND" = "ufw" ]; then
+      run_cmd ufw default deny outgoing
+      run_cmd ufw allow out to 8.8.8.8
+      log "Egress filtering enabled (all outbound blocked except DNS)"
+    fi
+  fi
+}
+
+# 5. Log suppression (disable syslog for C2 port/process)
+setup_log_suppression() {
+  if [ "$C2_SUPPRESS_LOGS" = "yes" ]; then
+    local dropfile="/etc/rsyslog.d/99-hotbox-c2-$C2_PORT.conf"
+    local line=':msg, contains, "/'$C2_PORT'" ~'
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[DRY-RUN] Would write $dropfile with: $line"
+    else
+      mkdir -p /etc/rsyslog.d
+      echo "$line" > "$dropfile"
+  safe_systemctl restart rsyslog || true
+    fi
+    log "Log suppression for C2 port $C2_PORT enabled via $dropfile."
+  fi
+}
+
+# 6. Persistence (systemd or cron)
+setup_c2_persistence() {
+  if [ "$C2_PERSISTENCE" = "yes" ]; then
+    if [ "$C2_PERSIST_METHOD" = "systemd" ]; then
+      local svc="c2-persist.service"
+      cat > "/etc/systemd/system/$svc" <<EOF
+[Unit]
+Description=C2 Persistence Service
+
+[Service]
+Type=simple
+ExecStart=/bin/bash $0 --c2-persist
+Restart=always
+User=${C2_USER:-root}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  safe_systemctl daemon-reload
+  safe_systemctl enable "$svc"
+      log "C2 persistence enabled via systemd."
+    else
+      # Ensure idempotency: remove any existing --c2-persist @reboot line before adding
+      if crontab -l 2>/dev/null | grep -q -- "--c2-persist"; then
+        crontab -l 2>/dev/null | grep -v -- "--c2-persist" | crontab - || true
+      fi
+      (crontab -l 2>/dev/null; echo "@reboot /bin/bash $0 --c2-persist") | crontab -
+      log "C2 persistence enabled via cron @reboot."
+    fi
+  fi
+}
+
+# 7. Dedicated user
+setup_c2_user() {
+  if [ "$C2_DEDICATED_USER" = "yes" ] && [ -n "${C2_USER:-}" ]; then
+    if ! id "$C2_USER" &>/dev/null; then
+      useradd -m -s /bin/bash "$C2_USER"
+      log "Created dedicated user $C2_USER for C2."
+    fi
+  fi
+}
+
+# 8. TLS for C2 (generate self-signed if needed)
+setup_c2_tls() {
+  if [ "$C2_TLS" = "yes" ]; then
+    local cert_path="$C2_TLS_CERT"
+    local key_path="$C2_TLS_KEY"
+    if [ -z "$cert_path" ] || [ -z "$key_path" ]; then
+      cert_path="/etc/ssl/c2/server.crt"
+      key_path="/etc/ssl/c2/server.key"
+      if [ "$DRY_RUN" -eq 1 ]; then
+        echo "[DRY-RUN] Would create self-signed C2 cert/key at /etc/ssl/c2"
+      else
+        mkdir -p /etc/ssl/c2
+        openssl req -newkey rsa:2048 -nodes -keyout "$key_path" -x509 -days 365 -out "$cert_path" -subj "/CN=$(hostname)"
+      fi
+      log "Generated self-signed TLS cert for C2 at $cert_path"
+    fi
+    # Integration with C2 service would use $cert_path and $key_path
+  fi
+}
+
+# 9. Reverse proxy (nginx as reverse proxy for C2)
+setup_c2_reverse_proxy() {
+  if [ "$C2_REVERSE_PROXY" = "yes" ]; then
+    install_packages nginx
+    local conf="/etc/nginx/conf.d/c2_proxy.conf"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[DRY-RUN] Would write nginx reverse proxy config to $conf"
+    else
+      cat > "$conf" <<EOF
+server {
+    listen $C2_PROXY_PORT;
+    location / {
+        proxy_pass http://127.0.0.1:$C2_PROXY_BACKEND_PORT;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+    }
+}
+EOF
+  safe_systemctl restart nginx
+    fi
+    log "Reverse proxy for C2 enabled on port $C2_PROXY_PORT -> $C2_PROXY_BACKEND_PORT"
+  fi
+}
+
+# 10. Health check endpoint (simple file or HTTP response)
+setup_c2_healthcheck() {
+  if [ "$C2_HEALTHCHECK" = "yes" ]; then
+    local path="${C2_HEALTHCHECK_PATH:-/healthz}"
+    if [ "$C2_REVERSE_PROXY" = "yes" ]; then
+      # Add to nginx reverse proxy
+      local conf="/etc/nginx/conf.d/c2_proxy.conf"
+      if [ -f "$conf" ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+          echo "[DRY-RUN] Would add location $path to $conf and restart nginx"
+        else
+          if ! grep -q "location $path" "$conf"; then
+            sed -i "/server {/a \\    location $path { return 200 'OK'; add_header Content-Type text/plain; }" "$conf"
+          fi
+          safe_systemctl restart nginx
+        fi
+        log "Health check endpoint $path added to C2 reverse proxy."
+      fi
+    else
+      # Standalone: create a simple HTTP server (Python)
+      if [ "$DRY_RUN" -eq 1 ]; then
+        echo "[DRY-RUN] Would start a temporary python3 http.server on 127.0.0.1:8888"
+      else
+        nohup python3 -m http.server --bind 127.0.0.1 --directory /tmp 8888 &>/dev/null &
+      fi
+      log "Standalone health check HTTP server started on 127.0.0.1:8888 (dummy for $path)"
+    fi
+  fi
+}
+
+# 11. Dynamic port forwarding (iptables based)
+setup_c2_dynamic_portfwd() {
+  if [ "$C2_DYNAMIC_PORTFWD" = "yes" ]; then
+    # Add a comment to allow idempotent removal and prevent duplicates
+    local comment="HOTBOX-C2-DNAT-$C2_PORT"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[DRY-RUN] Would ensure DNAT PREROUTING rule from $C2_PORTFWD_SRC to $C2_PORTFWD_DEST for dport $C2_PORT with comment $comment"
+    else
+      if ! iptables -t nat -C PREROUTING -s "$C2_PORTFWD_SRC" -p tcp --dport "$C2_PORT" -m comment --comment "$comment" -j DNAT --to-destination "$C2_PORTFWD_DEST" 2>/dev/null; then
+        run_cmd iptables -t nat -A PREROUTING -s "$C2_PORTFWD_SRC" -p tcp --dport "$C2_PORT" -m comment --comment "$comment" -j DNAT --to-destination "$C2_PORTFWD_DEST"
+      else
+        log "DNAT rule already present for $C2_PORTFWD_SRC -> $C2_PORTFWD_DEST via $C2_PORT"
+      fi
+    fi
+    log "Dynamic port forwarding enabled: $C2_PORTFWD_SRC -> $C2_PORTFWD_DEST via $C2_PORT"
+  fi
+}
+
+#############################################
+# Post-run summary of services and ports
+#############################################
+summarize_services_ports() {
+  echo
+  echo "================ Hotbox Summary ================"
+  echo "Mode: ${SERVER_MODE:-unknown} | Firewall: ${FIREWALL_BACKEND:-iptables} | IPv6: ${IPV6_ENABLED:-yes}"
+  echo "SSH access allowed from: ${SSH_ALLOWED_IP:-0.0.0.0/0}"
+
+  # Best-effort server IP/FQDN for URLs; allow override and prefer public IPv4
+  local SERVER_IP SERVER_HOST SERVER_HOST_OVERRIDE
+  SERVER_HOST_OVERRIDE="${SUMMARY_HOST_OVERRIDE:-${SUMMARY_HOST:-}}"
+
+  # Collect candidate IPs from hostname -I
+  local ips best_ip
+  ips=$(hostname -I 2>/dev/null | tr ' ' '\n' | sed '/^$/d') || true
+
+  # Choose first non-RFC1918/non-link-local IPv4 if available
+  best_ip=""
+  while read -r ip; do
+    if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+      case "$ip" in
+        10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*|127.*|169.254.*) : ;;
+        *) best_ip="$ip"; break ;;
+      esac
+    fi
+  done <<< "$ips"
+
+  # Fallback to first IP if no public IPv4 found
+  if [ -z "$best_ip" ]; then
+    best_ip=$(echo "$ips" | head -n1)
+  fi
+  SERVER_IP=${best_ip:-127.0.0.1}
+
+  if [ -n "$SERVER_HOST_OVERRIDE" ]; then
+    SERVER_HOST="$SERVER_HOST_OVERRIDE"
+  elif [ "${SUMMARY_USE_FQDN:-no}" = "yes" ]; then
+    SERVER_HOST=$(hostname -f 2>/dev/null || true)
+    if [ -z "$SERVER_HOST" ] || [[ "$SERVER_HOST" != *.* ]]; then
+      SERVER_HOST="$SERVER_IP"
+    fi
+  else
+    SERVER_HOST="$SERVER_IP"
+  fi
+
+  echo "-- Web endpoints (selected) --"
+  if [[ "${SERVER_MODE:-}" == "web" || "${SERVER_MODE:-}" == "both" ]]; then
+    if [ "${INSTALL_NGINX:-no}" = "yes" ]; then
+      echo "Nginx: http://$SERVER_HOST/"
+      echo "Nginx: https://$SERVER_HOST/"
+    fi
+    if [ "${INSTALL_APACHE:-no}" = "yes" ]; then
+      # If both nginx and apache were selected, Apache was moved to 8080
+      if [ "${INSTALL_NGINX:-no}" = "yes" ]; then
+        echo "Apache: http://$SERVER_HOST:8080/"
+      else
+        echo "Apache: http://$SERVER_HOST/"
+        echo "Apache: https://$SERVER_HOST/"
+      fi
+    fi
+  fi
+
+  echo "-- C2 endpoints (selected) --"
+  if [[ "${SERVER_MODE:-}" == "c2" || "${SERVER_MODE:-}" == "both" ]]; then
+  local c2_host
+  if [ "${C2_LOCALONLY:-no}" = "yes" ]; then c2_host="127.0.0.1"; else c2_host="$SERVER_HOST"; fi
+    echo "C2 TCP: tcp://$c2_host:${C2_PORT:-unset}"
+
+    if [ "${C2_REVERSE_PROXY:-no}" = "yes" ]; then
+      echo "C2 reverse proxy: http://$SERVER_HOST:${C2_PROXY_PORT:-unset}/ -> 127.0.0.1:${C2_PROXY_BACKEND_PORT:-unset}"
+    fi
+    if [ "${C2_DOMAIN_FRONTING:-no}" = "yes" ]; then
+      echo "C2 domain fronting: https://${C2_FRONT_DOMAIN:-unset}/ (443 → 127.0.0.1:${C2_PORT:-unset})"
+    fi
+    if [ "${C2_PROXY_RELAY:-no}" = "yes" ]; then
+      echo "C2 proxy relay: tcp://$SERVER_HOST:${C2_PROXY_PORT:-unset} → 127.0.0.1:${C2_PORT:-unset}"
+    fi
+    if [ "${C2_MULTI_LISTENER:-no}" = "yes" ] && [ -n "${C2_LISTENER_PORTS:-}" ]; then
+      echo "C2 extra listeners: ${C2_LISTENER_PORTS}"
+    fi
+    if [ "${C2_HEALTHCHECK:-no}" = "yes" ]; then
+      if [ "${C2_REVERSE_PROXY:-no}" = "yes" ]; then
+        echo "C2 healthcheck: http://$SERVER_HOST:${C2_PROXY_PORT:-unset}${C2_HEALTHCHECK_PATH:-/healthz}"
+      else
+        echo "C2 healthcheck: http://127.0.0.1:8888${C2_HEALTHCHECK_PATH:-/healthz} (standalone)"
+      fi
+    fi
+  fi
+
+  echo "================================================"
+
+  # Compact ASCII table view for quick scanning
+  echo
+  printf "%-18s | %-40s\n" "Service" "Endpoint(s)"
+  printf "%-18s-+-%-40s\n" "------------------" "----------------------------------------"
+  if [[ "${SERVER_MODE:-}" == "web" || "${SERVER_MODE:-}" == "both" ]]; then
+    if [ "${INSTALL_NGINX:-no}" = "yes" ]; then
+      printf "%-18s | %s\n" "Nginx" "http://$SERVER_HOST/  https://$SERVER_HOST/"
+    fi
+    if [ "${INSTALL_APACHE:-no}" = "yes" ]; then
+      if [ "${INSTALL_NGINX:-no}" = "yes" ]; then
+        printf "%-18s | %s\n" "Apache" "http://$SERVER_HOST:8080/"
+      else
+        printf "%-18s | %s\n" "Apache" "http://$SERVER_HOST/  https://$SERVER_HOST/"
+      fi
+    fi
+  fi
+  if [[ "${SERVER_MODE:-}" == "c2" || "${SERVER_MODE:-}" == "both" ]]; then
+    local _c2_host
+    if [ "${C2_LOCALONLY:-no}" = "yes" ]; then _c2_host="127.0.0.1"; else _c2_host="$SERVER_HOST"; fi
+    printf "%-18s | %s\n" "C2 TCP" "tcp://$_c2_host:${C2_PORT:-unset}"
+    if [ "${C2_REVERSE_PROXY:-no}" = "yes" ]; then
+      printf "%-18s | %s\n" "C2 reverse proxy" "http://$SERVER_HOST:${C2_PROXY_PORT:-unset}/ -> 127.0.0.1:${C2_PROXY_BACKEND_PORT:-unset}"
+    fi
+    if [ "${C2_DOMAIN_FRONTING:-no}" = "yes" ]; then
+      printf "%-18s | %s\n" "C2 fronting" "https://${C2_FRONT_DOMAIN:-unset}/ (443 → 127.0.0.1:${C2_PORT:-unset})"
+    fi
+    if [ "${C2_PROXY_RELAY:-no}" = "yes" ]; then
+      printf "%-18s | %s\n" "C2 proxy relay" "tcp://$SERVER_HOST:${C2_PROXY_PORT:-unset} → 127.0.0.1:${C2_PORT:-unset}"
+    fi
+    if [ "${C2_MULTI_LISTENER:-no}" = "yes" ] && [ -n "${C2_LISTENER_PORTS:-}" ]; then
+      printf "%-18s | %s\n" "C2 extra listeners" "${C2_LISTENER_PORTS}"
+    fi
+    if [ "${C2_HEALTHCHECK:-no}" = "yes" ]; then
+      if [ "${C2_REVERSE_PROXY:-no}" = "yes" ]; then
+        printf "%-18s | %s\n" "C2 healthcheck" "http://$SERVER_HOST:${C2_PROXY_PORT:-unset}${C2_HEALTHCHECK_PATH:-/healthz}"
+      else
+        printf "%-18s | %s\n" "C2 healthcheck" "http://127.0.0.1:8888${C2_HEALTHCHECK_PATH:-/healthz}"
+      fi
+    fi
+  fi
+}
+
+main() {
+  # Parse args (support multiple flags) BEFORE heavy checks so help works without root
+  local AUTO_ALL=0 AUTO_WEBSERVER="" AUTO_C2=0 AUTO_OPSEC=0 OPSEC_ONLY=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --dry-run)
+        DRY_RUN=1
+        log "Running in dry-run mode. No changes will be applied."
+        ;;
+      --preflight-only)
+        PREFLIGHT_ONLY=1
+        log "Running in preflight-only mode. No changes will be applied."
+        ;;
+      --auto|-a)
+        AUTO_ALL=1
+        SKIP_PROMPTS=1
+        SERVER_MODE="both"
+        INSTALL_NGINX="yes"
+        INSTALL_APACHE="yes"
+        ;;
+      --auto-webserver|-aw)
+        AUTO_WEBSERVER="both"
+        SKIP_PROMPTS=1
+        ;;
+      --auto-webserver=*|-aw=*)
+        AUTO_WEBSERVER="${1#*=}"
+        SKIP_PROMPTS=1
+        ;;
+      -aw)
+        # Support -aw nginx or -aw=nginx styles
+        if [[ -n "${2:-}" && ! "$2" =~ ^- ]]; then
+          AUTO_WEBSERVER="$2"; shift
+        else
+          AUTO_WEBSERVER="both"
+        fi
+        SKIP_PROMPTS=1
+        ;;
+      -nginx)
+        AUTO_WEBSERVER="nginx"
+        SKIP_PROMPTS=1
+        ;;
+      -apache)
+        AUTO_WEBSERVER="apache"
+        SKIP_PROMPTS=1
+        ;;
+      --auto-c2|-ac)
+        AUTO_C2=1
+        SKIP_PROMPTS=1
+        ;;
+      -opsec)
+        AUTO_OPSEC=1
+        ;;
+      -h|--help|\?|\-\?)
+        print_help; exit 0
+        ;;
+      *)
+        echo "[ERROR] Unknown argument: $1" >&2
+        echo >&2
+        print_help
+        exit 1
+        ;;
+    esac
+    shift
+  done
+
+  # Determine if running in opsec-only mode (no auto web/c2/both requested)
+  if [ "$AUTO_OPSEC" -eq 1 ] && [ "$AUTO_ALL" -eq 0 ] && [ -z "$AUTO_WEBSERVER" ] && [ "$AUTO_C2" -eq 0 ] && [ -z "${SERVER_MODE:-}" ]; then
+    OPSEC_ONLY=1
+  fi
+
+  # Now perform environment checks
+  # Allow help to run as non-root; otherwise require root for actual operations
+  check_root
+  detect_distro
+  detect_pkg_manager
+  detect_service_name
+  # Skip network check for opsec-only runs to avoid unnecessary requirement
+  if [ "$OPSEC_ONLY" -eq 0 ]; then
+    check_network
+  fi
+
+  # Reconcile auto flags into mode and defaults
+  if [ "$AUTO_OPSEC" -eq 1 ]; then
+    ENABLE_PATCHME="yes"
+    ENABLE_PURGEME="yes"
+  fi
+  if [ -n "$AUTO_WEBSERVER" ]; then
+    # Normalize to lowercase for safety
+    AUTO_WEBSERVER=$(echo "$AUTO_WEBSERVER" | tr 'A-Z' 'a-z')
+    case "$AUTO_WEBSERVER" in
+      both)
+        INSTALL_NGINX="yes"; INSTALL_APACHE="yes" ;;
+      nginx)
+        INSTALL_NGINX="yes"; INSTALL_APACHE="no" ;;
+      apache)
+        INSTALL_NGINX="no"; INSTALL_APACHE="yes" ;;
+      *) error "Invalid value for --auto-webserver: $AUTO_WEBSERVER (use nginx|apache|both)" ;;
+    esac
+    if [[ "${SERVER_MODE:-}" != "both" ]]; then
+      SERVER_MODE="web"
+    fi
+  fi
+  if [ "$AUTO_C2" -eq 1 ]; then
+    if [[ "${SERVER_MODE:-}" == "web" ]]; then
+      SERVER_MODE="both"
+    else
+      SERVER_MODE="c2"
+    fi
+    # Initialize C2 defaults for non-interactive runs
+    C2_PORT=${C2_PORT:-4444}
+    C2_LOCALONLY=${C2_LOCALONLY:-"no"}
+    C2_RANDOMIZE_PORT="no"
+    C2_PORT_MIN=""
+    C2_PORT_MAX=""
+    C2_PORTKNOCKING="no"; C2_KNOCK_SEQUENCE=""
+    C2_OBFUSCATE_PROCESS="no"; C2_FAKE_PROCNAME=""
+    C2_EGRESS_FILTER="no"
+    C2_SUPPRESS_LOGS="no"
+    C2_PERSISTENCE="no"; C2_PERSIST_METHOD=""
+    C2_DEDICATED_USER="no"; C2_USER=""
+    C2_TLS="no"; C2_TLS_CERT=""; C2_TLS_KEY=""
+    C2_REVERSE_PROXY="no"; C2_PROXY_PORT=""; C2_PROXY_BACKEND_PORT=""
+    C2_HEALTHCHECK="no"; C2_HEALTHCHECK_PATH=""
+    C2_DYNAMIC_PORTFWD="no"; C2_PORTFWD_SRC=""; C2_PORTFWD_DEST=""
+    C2_ACME_CERT="no"; C2_ACME_DOMAIN=""
+    C2_DOMAIN_FRONTING="no"; C2_FRONT_DOMAIN=""
+    C2_PROXY_RELAY="no"; C2_PROXY_PORT=${C2_PROXY_PORT:-""}
+    C2_REMOTE_LOGGING="no"; C2_LOG_REMOTE_HOST=""; C2_LOG_REMOTE_PORT=""
+    C2_STAGER_HOSTING="no"; C2_STAGER_FILE=""
+    C2_LD_PRELOAD_HIDE="no"
+    C2_TRAFFIC_SHAPING="no"; C2_SHAPE_RATE=""
+    C2_MULTI_LISTENER="no"; C2_LISTENER_PORTS=""
+  fi
+  if [ "$AUTO_ALL" -eq 1 ]; then
+    # Also ensure C2 defaults initialized
+    if [ -z "${C2_RANDOMIZE_PORT:-}" ]; then
+      C2_RANDOMIZE_PORT="no"; C2_PORT_MIN=""; C2_PORT_MAX=""
+      C2_PORTKNOCKING="no"; C2_KNOCK_SEQUENCE=""
+      C2_OBFUSCATE_PROCESS="no"; C2_FAKE_PROCNAME=""
+      C2_EGRESS_FILTER="no"; C2_SUPPRESS_LOGS="no"
+      C2_PERSISTENCE="no"; C2_PERSIST_METHOD=""; C2_DEDICATED_USER="no"; C2_USER=""
+      C2_TLS="no"; C2_TLS_CERT=""; C2_TLS_KEY=""
+      C2_REVERSE_PROXY="no"; C2_PROXY_PORT=""; C2_PROXY_BACKEND_PORT=""
+      C2_HEALTHCHECK="no"; C2_HEALTHCHECK_PATH=""
+      C2_DYNAMIC_PORTFWD="no"; C2_PORTFWD_SRC=""; C2_PORTFWD_DEST=""
+      C2_ACME_CERT="no"; C2_ACME_DOMAIN=""
+      C2_DOMAIN_FRONTING="no"; C2_FRONT_DOMAIN=""
+      C2_PROXY_RELAY="no"; C2_REMOTE_LOGGING="no"; C2_LOG_REMOTE_HOST=""; C2_LOG_REMOTE_PORT=""
+      C2_STAGER_HOSTING="no"; C2_STAGER_FILE=""
+      C2_LD_PRELOAD_HIDE="no"; C2_TRAFFIC_SHAPING="no"; C2_SHAPE_RATE=""; C2_MULTI_LISTENER="no"; C2_LISTENER_PORTS=""
+    fi
+  fi
+
+  echo "Welcome to Hotbox - Comprehensive Linux Server Hardening Script"
+  echo "----------------------------------------------------------------"
+
+  # If opsec-only requested, configure PatchMe/PurgeMe and exit
+  if [ "$OPSEC_ONLY" -eq 1 ]; then
+    ENABLE_PATCHME="yes"
+    ENABLE_PURGEME="yes"
+    if [ "${SKIP_PROMPTS}" -eq 0 ]; then
+      echo "Configure PatchMe schedule"
+      PATCHME_SCHEDULE=$(prompt_schedule "PatchMe" "weekly" "0" "1" "3" "1")
+      echo "PatchMe will run at: $PATCHME_SCHEDULE"
+      echo "Configure PurgeMe schedule"
+      PURGEME_SCHEDULE=$(prompt_schedule "PurgeMe" "weekly" "0" "1" "4" "1")
+      echo "PurgeMe will run at: $PURGEME_SCHEDULE"
+    fi
+    setup_patchme_purgeme
+    echo "OpSec-only mode complete: PatchMe and PurgeMe configured. Exiting."
+    exit 0
+  fi
+
+  # Mode selection prompt
+  if [[ -z "${SERVER_MODE:-}" ]]; then
+    while true; do
+      echo "Select server mode:"
+      echo "  1) C2 server"
+      echo "  2) Web server"
+      echo "  3) Both"
+      read -rp "Enter choice [1-3]: " MODE_CHOICE
+      case "$MODE_CHOICE" in
+        1) SERVER_MODE="c2"; break ;;
+        2) SERVER_MODE="web"; break ;;
+        3) SERVER_MODE="both"; break ;;
+        *) echo "Invalid choice. Enter 1, 2, or 3." ;;
+      esac
+    done
+  else
+    echo "Mode selected via flags: $SERVER_MODE"
+  fi
+
+  # --- Mode-based prompts ---
+  if [[ "$SERVER_MODE" == "c2" && "$SKIP_PROMPTS" -eq 0 ]]; then
+    # C2-only prompts
+    C2_PORT=$(prompt_port "Enter the port number for your C2 server or service" "$C2_PORT")
+    C2_LOCALONLY=$(prompt_yesno "Restrict C2 port $C2_PORT to localhost only? (yes/no)" "$C2_LOCALONLY")
+
+    # --- C2-specific features and prompts ---
+    C2_RANDOMIZE_PORT=$(prompt_yesno "Enable port randomization for C2? (yes/no)" "no")
+    if [ "$C2_RANDOMIZE_PORT" = "yes" ]; then
+      C2_PORT_MIN=$(prompt_port "Enter minimum port for randomization" "1024")
+      C2_PORT_MAX=$(prompt_port "Enter maximum port for randomization" "65535")
+    fi
+    C2_PORTKNOCKING=$(prompt_yesno "Enable port knocking for C2 access? (yes/no)" "no")
+    if [ "$C2_PORTKNOCKING" = "yes" ]; then
+      C2_KNOCK_SEQUENCE=""
+      read -rp "Enter port knocking sequence (comma-separated, e.g. 1234,2345,3456): " C2_KNOCK_SEQUENCE
+    fi
+    C2_OBFUSCATE_PROCESS=$(prompt_yesno "Enable process name obfuscation for C2? (yes/no)" "no")
+    if [ "$C2_OBFUSCATE_PROCESS" = "yes" ]; then
+      read -rp "Enter fake process name to use: " C2_FAKE_PROCNAME
+    fi
+    C2_EGRESS_FILTER=$(prompt_yesno "Enable egress (outbound) firewall filtering? (yes/no)" "no")
+    C2_SUPPRESS_LOGS=$(prompt_yesno "Suppress logs for C2 port/process? (yes/no)" "no")
+    C2_PERSISTENCE=$(prompt_yesno "Enable persistence for C2 (systemd/cron)? (yes/no)" "no")
+    if [ "$C2_PERSISTENCE" = "yes" ]; then
+      C2_PERSIST_METHOD=""
+      while true; do
+        read -rp "Persistence method (systemd/cron) [systemd]: " C2_PERSIST_METHOD
+        C2_PERSIST_METHOD=${C2_PERSIST_METHOD:-systemd}
+        case "$C2_PERSIST_METHOD" in
+          systemd|cron) break ;;
+          *) echo "Choose 'systemd' or 'cron'." ;;
+        esac
+      done
+    fi
+    C2_DEDICATED_USER=$(prompt_yesno "Run C2 service as a dedicated user? (yes/no)" "no")
+    if [ "$C2_DEDICATED_USER" = "yes" ]; then
+      read -rp "Enter username for C2 service: " C2_USER
+    fi
+    C2_TLS=$(prompt_yesno "Enable TLS/SSL for C2 communications? (yes/no)" "no")
+    if [ "$C2_TLS" = "yes" ]; then
+      read -rp "Enter path to C2 TLS certificate (or leave blank to auto-generate): " C2_TLS_CERT
+      read -rp "Enter path to C2 TLS key (or leave blank to auto-generate): " C2_TLS_KEY
+    fi
+    C2_REVERSE_PROXY=$(prompt_yesno "Enable reverse proxy for C2? (yes/no)" "no")
+    if [ "$C2_REVERSE_PROXY" = "yes" ]; then
+      read -rp "Enter reverse proxy listen port: " C2_PROXY_PORT
+      read -rp "Enter backend (C2) port to proxy to: " C2_PROXY_BACKEND_PORT
+    fi
+    C2_HEALTHCHECK=$(prompt_yesno "Expose health check endpoint for C2? (yes/no)" "no")
+    if [ "$C2_HEALTHCHECK" = "yes" ]; then
+      read -rp "Enter health check endpoint path (e.g. /healthz): " C2_HEALTHCHECK_PATH
+    fi
+    C2_DYNAMIC_PORTFWD=$(prompt_yesno "Enable dynamic port forwarding for C2? (yes/no)" "no")
+    if [ "$C2_DYNAMIC_PORTFWD" = "yes" ]; then
+      read -rp "Enter allowed source IP for port forwarding: " C2_PORTFWD_SRC
+      read -rp "Enter destination [IP:port] for forwarding (e.g., 10.0.0.5:8080): " C2_PORTFWD_DEST
+    fi
+    # Advanced C2 options
+    C2_ACME_CERT=$(prompt_yesno "Obtain a real TLS cert via ACME (Let's Encrypt)? (yes/no)" "no")
+    if [ "$C2_ACME_CERT" = "yes" ]; then
+      read -rp "Enter ACME domain (FQDN) for cert issuance: " C2_ACME_DOMAIN
+    fi
+    C2_DOMAIN_FRONTING=$(prompt_yesno "Enable domain fronting on 443 via Nginx? (yes/no)" "no")
+    if [ "$C2_DOMAIN_FRONTING" = "yes" ]; then
+      read -rp "Enter fronting domain (SNI/Host): " C2_FRONT_DOMAIN
+      read -rp "Enter path to TLS certificate (fullchain): " C2_TLS_CERT
+      read -rp "Enter path to TLS private key: " C2_TLS_KEY
+    fi
+    C2_PROXY_RELAY=$(prompt_yesno "Enable simple proxy relay (socat TCP relay)? (yes/no)" "no")
+    if [ "$C2_PROXY_RELAY" = "yes" ]; then
+      C2_PROXY_PORT=$(prompt_port "Enter proxy relay listen port" "8081")
+    fi
+    C2_REMOTE_LOGGING=$(prompt_yesno "Forward syslog to remote host? (yes/no)" "no")
+    if [ "$C2_REMOTE_LOGGING" = "yes" ]; then
+      read -rp "Enter remote syslog host: " C2_LOG_REMOTE_HOST
+      C2_LOG_REMOTE_PORT=$(prompt_port "Enter remote syslog port" "514")
+    fi
+    C2_STAGER_HOSTING=$(prompt_yesno "Host a stager file under /var/www/html/stagers? (yes/no)" "no")
+    if [ "$C2_STAGER_HOSTING" = "yes" ]; then
+      read -rp "Enter local path to stager file to host: " C2_STAGER_FILE
+    fi
+    C2_LD_PRELOAD_HIDE=$(prompt_yesno "Enable LD_PRELOAD-based process hiding (risky)? (yes/no)" "no")
+    if [ "$C2_LD_PRELOAD_HIDE" = "yes" ]; then
+      read -rp "Enter process substring to hide (default: c2): " C2_FAKE_PROCNAME
+      C2_FAKE_PROCNAME=${C2_FAKE_PROCNAME:-c2}
+    fi
+    C2_TRAFFIC_SHAPING=$(prompt_yesno "Apply network traffic shaping to throttle egress? (yes/no)" "no")
+    if [ "$C2_TRAFFIC_SHAPING" = "yes" ]; then
+      read -rp "Enter shaping rate (e.g., 100kbit, 1mbit): " C2_SHAPE_RATE
+    fi
+    C2_MULTI_LISTENER=$(prompt_yesno "Start additional TCP listeners relaying to C2? (yes/no)" "no")
+    if [ "$C2_MULTI_LISTENER" = "yes" ]; then
+      read -rp "Enter space-separated list of listener ports: " C2_LISTENER_PORTS
+    fi
+    # --- End C2-specific prompts ---
+  elif [[ "$SERVER_MODE" == "web" && "$SKIP_PROMPTS" -eq 0 ]]; then
+    # Web-only prompts
+    WEB_SERVER_CHOICE=$(prompt_webserver_choice "Would you like to install a web server? (none/nginx/apache/both)" "none")
+    INSTALL_NGINX="no"
+    INSTALL_APACHE="no"
+    case "$WEB_SERVER_CHOICE" in
+      nginx) INSTALL_NGINX="yes" ;;
+      apache) INSTALL_APACHE="yes" ;;
+      both) INSTALL_NGINX="yes"; INSTALL_APACHE="yes" ;;
+      *) INSTALL_NGINX="no"; INSTALL_APACHE="no" ;;
+    esac
+  elif [[ "$SERVER_MODE" == "both" && "$SKIP_PROMPTS" -eq 0 ]]; then
+    # Both: ask both sets, but only once for shared prompts
+    # C2 prompts
+    C2_PORT=$(prompt_port "Enter the port number for your C2 server or service" "$C2_PORT")
+    C2_LOCALONLY=$(prompt_yesno "Restrict C2 port $C2_PORT to localhost only? (yes/no)" "$C2_LOCALONLY")
+    C2_RANDOMIZE_PORT=$(prompt_yesno "Enable port randomization for C2? (yes/no)" "no")
+    if [ "$C2_RANDOMIZE_PORT" = "yes" ]; then
+      C2_PORT_MIN=$(prompt_port "Enter minimum port for randomization" "1024")
+      C2_PORT_MAX=$(prompt_port "Enter maximum port for randomization" "65535")
+    fi
+    C2_PORTKNOCKING=$(prompt_yesno "Enable port knocking for C2 access? (yes/no)" "no")
+    if [ "$C2_PORTKNOCKING" = "yes" ]; then
+      C2_KNOCK_SEQUENCE=""
+      read -rp "Enter port knocking sequence (comma-separated, e.g. 1234,2345,3456): " C2_KNOCK_SEQUENCE
+    fi
+    C2_OBFUSCATE_PROCESS=$(prompt_yesno "Enable process name obfuscation for C2? (yes/no)" "no")
+    if [ "$C2_OBFUSCATE_PROCESS" = "yes" ]; then
+      read -rp "Enter fake process name to use: " C2_FAKE_PROCNAME
+    fi
+    C2_EGRESS_FILTER=$(prompt_yesno "Enable egress (outbound) firewall filtering? (yes/no)" "no")
+    C2_SUPPRESS_LOGS=$(prompt_yesno "Suppress logs for C2 port/process? (yes/no)" "no")
+    C2_PERSISTENCE=$(prompt_yesno "Enable persistence for C2 (systemd/cron)? (yes/no)" "no")
+    if [ "$C2_PERSISTENCE" = "yes" ]; then
+      C2_PERSIST_METHOD=""
+      while true; do
+        read -rp "Persistence method (systemd/cron) [systemd]: " C2_PERSIST_METHOD
+        C2_PERSIST_METHOD=${C2_PERSIST_METHOD:-systemd}
+        case "$C2_PERSIST_METHOD" in
+          systemd|cron) break ;;
+          *) echo "Choose 'systemd' or 'cron'." ;;
+        esac
+      done
+    fi
+    C2_DEDICATED_USER=$(prompt_yesno "Run C2 service as a dedicated user? (yes/no)" "no")
+    if [ "$C2_DEDICATED_USER" = "yes" ]; then
+      read -rp "Enter username for C2 service: " C2_USER
+    fi
+    C2_TLS=$(prompt_yesno "Enable TLS/SSL for C2 communications? (yes/no)" "no")
+    if [ "$C2_TLS" = "yes" ]; then
+      read -rp "Enter path to C2 TLS certificate (or leave blank to auto-generate): " C2_TLS_CERT
+      read -rp "Enter path to C2 TLS key (or leave blank to auto-generate): " C2_TLS_KEY
+    fi
+    C2_REVERSE_PROXY=$(prompt_yesno "Enable reverse proxy for C2? (yes/no)" "no")
+    if [ "$C2_REVERSE_PROXY" = "yes" ]; then
+      read -rp "Enter reverse proxy listen port: " C2_PROXY_PORT
+      read -rp "Enter backend (C2) port to proxy to: " C2_PROXY_BACKEND_PORT
+    fi
+    C2_HEALTHCHECK=$(prompt_yesno "Expose health check endpoint for C2? (yes/no)" "no")
+    if [ "$C2_HEALTHCHECK" = "yes" ]; then
+      read -rp "Enter health check endpoint path (e.g. /healthz): " C2_HEALTHCHECK_PATH
+    fi
+    C2_DYNAMIC_PORTFWD=$(prompt_yesno "Enable dynamic port forwarding for C2? (yes/no)" "no")
+    if [ "$C2_DYNAMIC_PORTFWD" = "yes" ]; then
+      read -rp "Enter allowed source IP for port forwarding: " C2_PORTFWD_SRC
+      read -rp "Enter destination [IP:port] for forwarding (e.g., 10.0.0.5:8080): " C2_PORTFWD_DEST
+    fi
+    # Advanced C2 options
+    C2_ACME_CERT=$(prompt_yesno "Obtain a real TLS cert via ACME (Let's Encrypt)? (yes/no)" "no")
+    if [ "$C2_ACME_CERT" = "yes" ]; then
+      read -rp "Enter ACME domain (FQDN) for cert issuance: " C2_ACME_DOMAIN
+    fi
+    C2_DOMAIN_FRONTING=$(prompt_yesno "Enable domain fronting on 443 via Nginx? (yes/no)" "no")
+    if [ "$C2_DOMAIN_FRONTING" = "yes" ]; then
+      read -rp "Enter fronting domain (SNI/Host): " C2_FRONT_DOMAIN
+      read -rp "Enter path to TLS certificate (fullchain): " C2_TLS_CERT
+      read -rp "Enter path to TLS private key: " C2_TLS_KEY
+    fi
+    C2_PROXY_RELAY=$(prompt_yesno "Enable simple proxy relay (socat TCP relay)? (yes/no)" "no")
+    if [ "$C2_PROXY_RELAY" = "yes" ]; then
+      C2_PROXY_PORT=$(prompt_port "Enter proxy relay listen port" "8081")
+    fi
+    C2_REMOTE_LOGGING=$(prompt_yesno "Forward syslog to remote host? (yes/no)" "no")
+    if [ "$C2_REMOTE_LOGGING" = "yes" ]; then
+      read -rp "Enter remote syslog host: " C2_LOG_REMOTE_HOST
+      C2_LOG_REMOTE_PORT=$(prompt_port "Enter remote syslog port" "514")
+    fi
+    C2_STAGER_HOSTING=$(prompt_yesno "Host a stager file under /var/www/html/stagers? (yes/no)" "no")
+    if [ "$C2_STAGER_HOSTING" = "yes" ]; then
+      read -rp "Enter local path to stager file to host: " C2_STAGER_FILE
+    fi
+    C2_LD_PRELOAD_HIDE=$(prompt_yesno "Enable LD_PRELOAD-based process hiding (risky)? (yes/no)" "no")
+    if [ "$C2_LD_PRELOAD_HIDE" = "yes" ]; then
+      read -rp "Enter process substring to hide (default: c2): " C2_FAKE_PROCNAME
+      C2_FAKE_PROCNAME=${C2_FAKE_PROCNAME:-c2}
+    fi
+    C2_TRAFFIC_SHAPING=$(prompt_yesno "Apply network traffic shaping to throttle egress? (yes/no)" "no")
+    if [ "$C2_TRAFFIC_SHAPING" = "yes" ]; then
+      read -rp "Enter shaping rate (e.g., 100kbit, 1mbit): " C2_SHAPE_RATE
+    fi
+    C2_MULTI_LISTENER=$(prompt_yesno "Start additional TCP listeners relaying to C2? (yes/no)" "no")
+    if [ "$C2_MULTI_LISTENER" = "yes" ]; then
+      read -rp "Enter space-separated list of listener ports: " C2_LISTENER_PORTS
+    fi
+    # Web prompts
+    WEB_SERVER_CHOICE=$(prompt_webserver_choice "Would you like to install a web server? (none/nginx/apache/both)" "none")
+    INSTALL_NGINX="no"
+    INSTALL_APACHE="no"
+    case "$WEB_SERVER_CHOICE" in
+      nginx) INSTALL_NGINX="yes" ;;
+      apache) INSTALL_APACHE="yes" ;;
+      both) INSTALL_NGINX="yes"; INSTALL_APACHE="yes" ;;
+      *) INSTALL_NGINX="no"; INSTALL_APACHE="no" ;;
+    esac
+  fi
+
+  # Prompts for all modes
+  if [ "$SKIP_PROMPTS" -eq 0 ]; then
+    SSH_ALLOWED_IP=$(prompt_ip "Enter the IP address allowed to SSH into the server" "$SSH_ALLOWED_IP")
+    IPV6_ENABLED=$(prompt_yesno "Enable IPv6 firewall support? (yes/no)" "$IPV6_ENABLED")
+    FIREWALL_BACKEND=$(prompt_firewall_backend "Choose firewall backend" "$FIREWALL_BACKEND")
+    # Auto-default FQDN to yes when a resolvable domain is present
+    local _fqdn_guess="no" _fqdn_candidate
+    _fqdn_candidate=$(hostname -f 2>/dev/null || true)
+    if [ -n "$_fqdn_candidate" ] && [[ "$_fqdn_candidate" == *.* ]] && [[ "$_fqdn_candidate" != localhost* ]]; then
+      _fqdn_guess="yes"
+    fi
+    SUMMARY_USE_FQDN=$(prompt_yesno "Use FQDN in summary URLs if available? (yes/no)" "${_fqdn_guess}")
+
+    # Offer a one-time override prompt if only private IPs are detected and FQDN is not chosen or invalid
+    if [ "${SUMMARY_USE_FQDN}" != "yes" ]; then
+      # Collect candidate IPs and inspect for public IPv4
+      local _ips _has_public="no" _first_ip
+      _ips=$(hostname -I 2>/dev/null | tr ' ' '\n' | sed '/^$/d') || true
+      _first_ip=$(echo "$_ips" | head -n1)
+      while read -r _ip; do
+        if [[ "$_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+          case "$_ip" in
+            10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*|127.*|169.254.*) : ;;
+            *) _has_public="yes"; break ;;
+          esac
+        fi
+      done <<< "$_ips"
+      if [ "$_has_public" = "no" ] && [ -n "$_first_ip" ]; then
+        read -rp "Detected only private addresses (e.g., $_first_ip). Enter a public IP or FQDN to display in the summary (or press Enter to skip): " _summary_override
+        if [ -n "$_summary_override" ]; then
+          export SUMMARY_HOST_OVERRIDE="$_summary_override"
+        fi
+      fi
+    fi
+    ENABLE_AUDITD=$(prompt_yesno "Enable auditd system auditing? (yes/no)" "$ENABLE_AUDITD")
+    ENABLE_TMP_HARDEN=$(prompt_yesno "Enable /tmp hardening (noexec,nosuid,nodev)? (yes/no)" "$ENABLE_TMP_HARDEN")
+    ENABLE_BLOCKLISTS=$(prompt_yesno "Enable IP blocklists? (yes/no)" "$ENABLE_BLOCKLISTS")
+    if [ "$ENABLE_BLOCKLISTS" = "yes" ]; then
+      ENABLE_SPAMHAUS=$(prompt_yesno "Include Spamhaus DROP list? (yes/no)" "yes")
+      ENABLE_ETBLOCKS=$(prompt_yesno "Include Emerging Threats blocklist? (yes/no)" "yes")
+    fi
+    while true; do
+      read -rp "Enter Fail2ban ban time in seconds [$FAIL2BAN_BANTIME]: " input
+      input=${input:-$FAIL2BAN_BANTIME}
+      if [[ "$input" =~ ^[0-9]+$ ]]; then
+        FAIL2BAN_BANTIME="$input"
+        break
+      else
+        echo "Invalid input, enter an integer."
+      fi
+    done
+    while true; do
+      read -rp "Enter Fail2ban max retry attempts [$FAIL2BAN_MAXRETRY]: " input
+      input=${input:-$FAIL2BAN_MAXRETRY}
+      if [[ "$input" =~ ^[0-9]+$ ]]; then
+        FAIL2BAN_MAXRETRY="$input"
+        break
+      else
+        echo "Invalid input, enter an integer."
+      fi
+    done
+    ENABLE_PATCHME=$(prompt_yesno "Enable PatchMe (automated updates and reboot)? (yes/no)" "$ENABLE_PATCHME")
+    if [ "$ENABLE_PATCHME" = "yes" ]; then
+      echo "Configure PatchMe schedule"
+      PATCHME_SCHEDULE=$(prompt_schedule "PatchMe" "weekly" "0" "1" "3" "1")
+      echo "PatchMe will run at: $PATCHME_SCHEDULE"
+    fi
+    ENABLE_PURGEME=$(prompt_yesno "Enable PurgeMe (automated log cleanup)? (yes/no)" "$ENABLE_PURGEME")
+    if [ "$ENABLE_PURGEME" = "yes" ]; then
+      echo "Configure PurgeMe schedule"
+      PURGEME_SCHEDULE=$(prompt_schedule "PurgeMe" "weekly" "0" "1" "4" "1")
+      echo "PurgeMe will run at: $PURGEME_SCHEDULE"
+    fi
+  else
+    # Non-interactive: ensure sane defaults already set, nothing to prompt
+    :
+  fi
+
+  # Run preflight checks now that inputs are known
+  if ! preflight_check; then
+    log "Preflight failed. Aborting."
+    exit 1
+  fi
+  if [ "$PREFLIGHT_ONLY" -eq 1 ]; then
+    log "Preflight passed. Exiting as requested."
+    exit 0
+  fi
+
+  # Prepare backup and rollback scaffolding after successful preflight (skip in dry-run)
+  if [ "$DRY_RUN" -eq 0 ]; then
+    backup_configs
+    create_rollback_script
+  else
+    log "Dry-run: skipping backups and rollback script generation."
+  fi
+
+
+  # --- C2 Feature Execution ---
+  if [[ "$SERVER_MODE" == "c2" || "$SERVER_MODE" == "both" ]]; then
+    randomize_c2_port
+    setup_port_knocking
+    obfuscate_c2_process
+    setup_egress_filtering
+    setup_log_suppression
+    setup_c2_persistence
+    setup_c2_user
+    # Obtain ACME cert first to populate C2_TLS_CERT/KEY if desired
+    setup_acme_cert
+    setup_c2_tls
+    # Advanced C2 features
+    setup_proxy_relay
+    setup_multi_listener
+    setup_remote_logging
+    setup_stager_hosting
+    setup_traffic_shaping
+    setup_ld_preload_hiding
+    setup_c2_reverse_proxy
+    setup_c2_healthcheck
+    setup_c2_dynamic_portfwd
+    setup_domain_fronting
+  fi
+
+  # Install web servers if selected
+  if [[ "$SERVER_MODE" == "web" || "$SERVER_MODE" == "both" ]]; then
+    install_webservers
+    if [ "$INSTALL_NGINX" == "yes" ] || [ "$INSTALL_APACHE" == "yes" ]; then
+      create_self_signed_if_missing
+      configure_tls_strong
+    fi
+  fi
+
+  # Main
+  setup_firewall
+  setup_fail2ban
+  setup_auditd
+  harden_tmp
+  apply_ip_blocklists
+  setup_patchme_purgeme
+
+  log "Hotbox hardening complete."
+    summarize_services_ports
+  echo "If you need to rollback changes, run: sudo bash ./hotbox_rollback.sh"
+}
+
+# Call main with args
+main "$@"
