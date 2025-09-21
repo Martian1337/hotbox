@@ -158,6 +158,7 @@ Flags:
   -apache                   Shortcut for --auto-webserver=apache
   --auto-c2, -ac            Non-interactive: C2-only defaults (port 4444, no extras)
   -opsec                    Enable PatchMe & PurgeMe (standalone: opsec-only config and exit)
+  --harden[=val], -harden   Harden SSH and/or Web. val: ssh|web|both (default: both). Standalone allowed.
   -h, --help, ?, -?         Show this help and exit
 
 Examples:
@@ -169,6 +170,9 @@ Examples:
   user@hotbox$ sudo ./hotbox.sh -ac
   user@hotbox$ sudo ./hotbox.sh -opsec
   user@hotbox$ sudo ./hotbox.sh -opsec --auto-webserver=apache
+  user@hotbox$ sudo ./hotbox.sh --harden=ssh
+  user@hotbox$ sudo ./hotbox.sh -harden=web
+  user@hotbox$ sudo ./hotbox.sh --harden
   user@hotbox$ SUMMARY_HOST_OVERRIDE=203.0.113.10 sudo ./hotbox.sh --auto
 EOF
 }
@@ -315,6 +319,11 @@ safe_systemctl() {
         rsyslog)
           # HUP rsyslogd to reload; best-effort
           pkill -HUP rsyslogd 2>/dev/null || true
+          return 0
+          ;;
+        sshd|ssh)
+          # Reload SSH daemon best-effort
+          pkill -HUP sshd 2>/dev/null || true
           return 0
           ;;
       esac
@@ -1464,6 +1473,107 @@ ssl_prefer_server_ciphers on;
 }
 
 
+harden_ssh() {
+  log "Applying SSH hardening..."
+  local sshd_main="/etc/ssh/sshd_config"
+  local dropdir="/etc/ssh/sshd_config.d"
+  local dropfile="$dropdir/99-hotbox-hardening.conf"
+  backup_file "$sshd_main"
+  [ -d "$dropdir" ] && backup_file "$dropdir"
+
+  local harden_conf=""
+  harden_conf+="# Hotbox SSH hardening\n"
+  harden_conf+="PasswordAuthentication no\n"
+  harden_conf+="PermitRootLogin prohibit-password\n"
+  harden_conf+="KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org\n"
+  harden_conf+="MACs hmac-sha2-512,hmac-sha2-256\n"
+  harden_conf+="Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com\n"
+  if [ -n "${SSH_ALLOWED_USERS:-}" ]; then
+    harden_conf+="AllowUsers ${SSH_ALLOWED_USERS}\n"
+  fi
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would write SSH hardening to $dropfile or patch $sshd_main"
+    printf "%b" "$harden_conf"
+  else
+    if [ -d "$dropdir" ]; then
+      printf "%b" "$harden_conf" > "$dropfile"
+    else
+      for kv in "PasswordAuthentication no" "PermitRootLogin prohibit-password"; do
+        key="${kv%% *}"; val="${kv#* }"
+        if grep -qi "^\s*${key}\b" "$sshd_main"; then
+          sed -i "s/^\s*${key}.*/${key} ${val}/I" "$sshd_main"
+        else
+          echo "${key} ${val}" >> "$sshd_main"
+        fi
+      done
+      grep -qi '^\s*KexAlgorithms\b' "$sshd_main" || echo "KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org" >> "$sshd_main"
+      grep -qi '^\s*MACs\b' "$sshd_main" || echo "MACs hmac-sha2-512,hmac-sha2-256" >> "$sshd_main"
+      grep -qi '^\s*Ciphers\b' "$sshd_main" || echo "Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com" >> "$sshd_main"
+      if [ -n "${SSH_ALLOWED_USERS:-}" ] && ! grep -qi '^\s*AllowUsers\b' "$sshd_main"; then
+        echo "AllowUsers ${SSH_ALLOWED_USERS}" >> "$sshd_main"
+      fi
+    fi
+    if command -v sshd >/dev/null 2>&1; then
+      if sshd -t >/dev/null 2>&1; then
+        safe_systemctl reload ssh || safe_systemctl reload sshd || true
+        log "SSHD config validated and reloaded."
+      else
+        log "[ERROR] sshd -t failed; reverting changes."
+        create_rollback_script; bash "$ROLLBACK_SCRIPT" || true
+      fi
+    fi
+  fi
+}
+
+harden_web() {
+  log "Applying Web hardening..."
+  local did_any=0
+  if command -v nginx >/dev/null 2>&1 && [ -d /etc/nginx ]; then
+    local nconf="/etc/nginx/conf.d/99-hotbox-security.conf"
+    local ndata="add_header X-Frame-Options \"SAMEORIGIN\" always;\nadd_header X-Content-Type-Options \"nosniff\" always;\nadd_header Referrer-Policy \"no-referrer-when-downgrade\" always;\nserver_tokens off;\n"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[DRY-RUN] Would write $nconf:"; printf "%b" "$ndata"
+    else
+      printf "%b" "$ndata" > "$nconf"
+      if nginx -t >/dev/null 2>&1; then
+        safe_systemctl reload nginx || true
+        log "Nginx security headers applied."
+        did_any=1
+      else
+        log "[ERROR] nginx config test failed; not reloading."
+      fi
+    fi
+  fi
+  if command -v apachectl >/dev/null 2>&1 && [ -d /etc/httpd -o -d /etc/apache2 ]; then
+    local aconf
+    if [ -d /etc/apache2 ]; then
+      aconf="/etc/apache2/conf-available/hotbox-security.conf"
+    else
+      aconf="/etc/httpd/conf.d/hotbox-security.conf"
+    fi
+    local adata="# Hotbox Web security\nServerTokens Prod\nServerSignature Off\n<IfModule mod_headers.c>\n  Header always set X-Frame-Options \"SAMEORIGIN\"\n  Header always set X-Content-Type-Options \"nosniff\"\n  Header always set Referrer-Policy \"no-referrer-when-downgrade\"\n</IfModule>\n"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[DRY-RUN] Would write $aconf:"; printf "%b" "$adata"
+    else
+      printf "%b" "$adata" > "$aconf"
+      if [ -d /etc/apache2 ]; then
+        run_cmd a2enmod headers || true
+        run_cmd a2enconf hotbox-security || true
+        apachectl configtest >/dev/null 2>&1 && safe_systemctl reload apache2 || true
+      else
+        apachectl configtest >/dev/null 2>&1 && safe_systemctl reload httpd || true
+      fi
+      log "Apache security headers applied."
+      did_any=1
+    fi
+  fi
+  if [ "$did_any" -eq 0 ]; then
+    log "No supported web servers detected; web hardening skipped."
+  fi
+}
+
+
 
 create_self_signed_if_missing() {
   log "Checking for existing TLS certificates..."
@@ -2299,6 +2409,7 @@ summarize_services_ports() {
 main() {
   # Parse args (support multiple flags) BEFORE heavy checks so help works without root
   local AUTO_ALL=0 AUTO_WEBSERVER="" AUTO_C2=0 AUTO_OPSEC=0 OPSEC_ONLY=0
+  local HARDEN_REQUESTED=0 HARDEN_TARGET="both" HARDEN_ONLY=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --dry-run)
@@ -2348,6 +2459,19 @@ main() {
       -opsec)
         AUTO_OPSEC=1
         ;;
+      --harden|-harden)
+        HARDEN_REQUESTED=1
+        HARDEN_TARGET="both"
+        ;;
+      --harden=*|-harden=*)
+        HARDEN_REQUESTED=1
+        HARDEN_TARGET="${1#*=}"
+        HARDEN_TARGET=$(echo "$HARDEN_TARGET" | tr 'A-Z' 'a-z')
+        case "$HARDEN_TARGET" in
+          ssh|web|both) : ;;
+          *) echo "[ERROR] Invalid value for --harden: $HARDEN_TARGET (use ssh|web|both)" >&2; print_help; exit 1 ;;
+        esac
+        ;;
       -h|--help|\?|\-\?)
         print_help; exit 0
         ;;
@@ -2361,6 +2485,11 @@ main() {
     shift
   done
 
+  # Determine if running in harden-only mode (no auto ops, but harden requested)
+  if [ "$HARDEN_REQUESTED" -eq 1 ] && [ "$AUTO_ALL" -eq 0 ] && [ -z "$AUTO_WEBSERVER" ] && [ "$AUTO_C2" -eq 0 ] && [ "$AUTO_OPSEC" -eq 0 ] && [ -z "${SERVER_MODE:-}" ]; then
+    HARDEN_ONLY=1
+  fi
+
   # Determine if running in opsec-only mode (no auto web/c2/both requested)
   if [ "$AUTO_OPSEC" -eq 1 ] && [ "$AUTO_ALL" -eq 0 ] && [ -z "$AUTO_WEBSERVER" ] && [ "$AUTO_C2" -eq 0 ] && [ -z "${SERVER_MODE:-}" ]; then
     OPSEC_ONLY=1
@@ -2372,8 +2501,8 @@ main() {
   detect_distro
   detect_pkg_manager
   detect_service_name
-  # Skip network check for opsec-only runs to avoid unnecessary requirement
-  if [ "$OPSEC_ONLY" -eq 0 ]; then
+  # Skip network check for opsec-only and harden-only runs to avoid unnecessary requirement
+  if [ "$OPSEC_ONLY" -eq 0 ] && [ "$HARDEN_ONLY" -eq 0 ]; then
     check_network
   fi
 
@@ -2451,6 +2580,24 @@ main() {
 
   echo "Welcome to Hotbox - Comprehensive Linux Server Hardening Script"
   echo "----------------------------------------------------------------"
+
+  # Harden-only early path
+  if [ "$HARDEN_ONLY" -eq 1 ]; then
+    if [ "$DRY_RUN" -eq 0 ]; then
+      backup_configs
+      create_rollback_script
+    else
+      log "Dry-run: skipping backups and rollback script generation."
+    fi
+    if [ "$HARDEN_TARGET" = "ssh" ] || [ "$HARDEN_TARGET" = "both" ]; then
+      harden_ssh
+    fi
+    if [ "$HARDEN_TARGET" = "web" ] || [ "$HARDEN_TARGET" = "both" ]; then
+      harden_web
+    fi
+    log "Harden-only mode complete. Exiting."
+    exit 0
+  fi
 
   # If opsec-only requested, configure PatchMe/PurgeMe and exit
   if [ "$OPSEC_ONLY" -eq 1 ]; then
@@ -2829,11 +2976,19 @@ main() {
       create_self_signed_if_missing
       configure_tls_strong
     fi
+    # If hardening requested in a combined run, apply web hardening after web setup
+    if [ "$HARDEN_REQUESTED" -eq 1 ] && { [ "$HARDEN_TARGET" = "web" ] || [ "$HARDEN_TARGET" = "both" ]; }; then
+      harden_web
+    fi
   fi
 
   # Main
   setup_firewall
   setup_fail2ban
+  # Apply SSH hardening in common phase if requested and not in harden-only path
+  if [ "$HARDEN_REQUESTED" -eq 1 ] && { [ "$HARDEN_TARGET" = "ssh" ] || [ "$HARDEN_TARGET" = "both" ]; }; then
+    harden_ssh
+  fi
   setup_auditd
   harden_tmp
   apply_ip_blocklists
