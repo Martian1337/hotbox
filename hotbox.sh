@@ -1,29 +1,4 @@
 #!/bin/bash
-# Hotbox
-# Author: Martian1337
-# License: MIT
-# Usage: sudo ./hotbox.sh [--dry-run]
-
-set -euo pipefail
-shopt -s nullglob
-
-### Globals ###
-DRY_RUN=0
-PREFLIGHT_ONLY=0
-BACKUP_DIR="/root/hotbox_backups_$(date +%Y%m%d%H%M%S)"
-SKIP_PROMPTS=0
-SKIP_WEB_PROMPTS=0
-SKIP_C2_PROMPTS=0
-SKIP_OPSEC_PROMPTS=0
-SKIP_GLOBALS=0
-
-# --- Scheduling helpers (daily/weekly/monthly) ---
-ROLLBACK_SCRIPT="./hotbox_rollback.sh"
-LOGFILE="/var/log/hotbox.log"
-
-# User selections and defaults
-C2_PORT=4444
-C2_LOCALONLY="no"
 SSH_ALLOWED_IP="127.0.0.1"
 IPV6_ENABLED="yes"
 FIREWALL_BACKEND="iptables"
@@ -42,6 +17,21 @@ ENABLE_PURGEME="no"
 PURGEME_SCHEDULE="0 4 * * 0"   # Sundays 4AM
 SUMMARY_USE_FQDN="no"
 APACHE_MOVED_TO_8080="no"
+
+# Defaults for runtime files and flags
+LOGFILE="${LOGFILE:-./hotbox.log}"
+BACKUP_DIR="${BACKUP_DIR:-./hotbox_backup_$(date +%Y%m%d_%H%M%S)}"
+ROLLBACK_SCRIPT="${ROLLBACK_SCRIPT:-./hotbox_rollback.sh}"
+
+# Default control flags
+DRY_RUN=${DRY_RUN:-0}
+PREFLIGHT_ONLY=${PREFLIGHT_ONLY:-0}
+SKIP_GLOBALS=${SKIP_GLOBALS:-0}
+SKIP_WEB_PROMPTS=${SKIP_WEB_PROMPTS:-0}
+SKIP_C2_PROMPTS=${SKIP_C2_PROMPTS:-0}
+SKIP_OPSEC_PROMPTS=${SKIP_OPSEC_PROMPTS:-0}
+SKIP_PROMPTS=${SKIP_PROMPTS:-0}
+SERVER_MODE=${SERVER_MODE:-}
 
 ### Helper Functions ###
 
@@ -156,12 +146,11 @@ Usage:
 Flags:
   --dry-run                 Preview actions without applying changes
   --preflight-only          Run preflight checks and exit (no changes)
-  --skip-globals, -sg       Apply only module-specific configs implied by flags (web/C2/opsec) and skip global prompts/steps; still prints summary
+  -sg                       Apply only module-specific configs implied by flags (web/C2/opsec) and skip global prompts/steps; still prints summary
   --auto, -a                Non-interactive: mode=both, install nginx+apache, C2 defaults
-  --auto-webserver[=val], -aw[=val]  Non-interactive: web-only; val: nginx|apache|both (default: both)
-  -nginx                    Shortcut for --auto-webserver=nginx
-  -apache                   Shortcut for --auto-webserver=apache
-  --auto-c2, -ac            Non-interactive: C2-only defaults (port 4444, no extras)
+  -aw                       Non-interactive: enable Web module (defaults to both); combine with -nginx | -apache | -both
+  -nginx | -apache | -both  Select which web server(s) to install when used with -aw
+  -ac                       Non-interactive: C2-only defaults (port 4444, no extras)
   -opsec                    Enable PatchMe & PurgeMe (standalone: opsec-only config and exit)
   --harden[=val], -harden   Harden SSH and/or Web. val: ssh|web|both (default: both). Standalone allowed.
   -h, --help, ?, -?         Show this help and exit
@@ -169,12 +158,13 @@ Flags:
 Examples:
   user@hotbox$ sudo ./hotbox.sh --auto
   user@hotbox$ sudo ./hotbox.sh -a
-  user@hotbox$ sudo ./hotbox.sh --auto-webserver=nginx
-  user@hotbox$ sudo ./hotbox.sh -aw apache
-  user@hotbox$ sudo ./hotbox.sh --auto-c2
+  user@hotbox$ sudo ./hotbox.sh -aw -nginx
+  user@hotbox$ sudo ./hotbox.sh -aw -apache
+  user@hotbox$ sudo ./hotbox.sh -aw -both
+  user@hotbox$ sudo ./hotbox.sh -ac
   user@hotbox$ sudo ./hotbox.sh -ac
   user@hotbox$ sudo ./hotbox.sh -opsec
-  user@hotbox$ sudo ./hotbox.sh -opsec --auto-webserver=apache
+  user@hotbox$ sudo ./hotbox.sh -opsec -aw -apache
   user@hotbox$ sudo ./hotbox.sh --harden=ssh
   user@hotbox$ sudo ./hotbox.sh -harden=web
   user@hotbox$ sudo ./hotbox.sh --harden
@@ -401,16 +391,13 @@ ensure_apache_listen_8080() {
     fi
   else
     if grep -qE '^Listen[[:space:]]+80(\b|$)' "$conf"; then
-      sed -i -E 's/^Listen[[:space:]]+80(\b.*)?/Listen 8080/' "$conf"
-    else
-      echo 'Listen 8080' >> "$conf"
+      sed -i -E '/^Listen[[:space:]]+80(\b|$)/d' "$conf"
     fi
+    printf '\nListen 8080\n' >> "$conf"
     changed=1
   fi
   if [ "$changed" -eq 1 ]; then
-    log "Apache configured to listen on port 8080"
-  else
-    log "Apache already configured to listen on 8080"
+    log "Adjusted Apache to listen on 8080 (updated $conf)."
   fi
   return 0
 }
@@ -429,9 +416,7 @@ check_disk_space() {
 check_dns_resolve() {
   local host="$1"
   [ -z "$host" ] && return 0
-  if ! getent ahosts "$host" >/dev/null 2>&1; then
-    preflight_add_warn "DNS resolution failed for $host."
-  fi
+  getent ahosts "$host" >/dev/null 2>&1 || preflight_add_warn "DNS failed to resolve $host"
 }
 
 check_firewall_backend_available() {
@@ -581,35 +566,6 @@ validate_cron_schedule() {
   fi
 }
 
-# --- Guided scheduling helpers (daily/weekly/monthly) ---
-normalize_dow() {
-  # Normalize various day-of-week inputs to 0-6 (0=Sun)
-  local v="${1,,}"
-  case "$v" in
-    0|7|sun|sunday) echo 0 ;;
-    1|mon|monday) echo 1 ;;
-    2|tue|tues|tuesday) echo 2 ;;
-    3|wed|weds|wednesday) echo 3 ;;
-    4|thu|thur|thurs|thursday) echo 4 ;;
-    5|fri|friday) echo 5 ;;
-    6|sat|saturday) echo 6 ;;
-    *) return 1 ;;
-  esac
-}
-
-prompt_frequency_choice() {
-  # Args: label, default
-  local label="$1"; local def="${2:-weekly}"; local ans
-  while true; do
-    read -rp "Choose $label schedule frequency (daily/weekly/monthly) [$def]: " ans
-    ans=${ans,,}
-    [ -z "$ans" ] && ans="$def"
-    case "$ans" in
-      daily|weekly|monthly) echo "$ans"; return 0 ;;
-      *) echo "Please enter 'daily', 'weekly', or 'monthly'." ;;
-    esac
-  done
-}
 
 prompt_hour() {
   local label="$1"; local def="${2:-3}"; local v
@@ -1287,49 +1243,33 @@ install_webservers() {
     log "No web servers selected for installation."
     return
   fi
-
-  # Install all selected packages
+  # Install packages
   install_packages "${pkgs[@]}"
 
-  # Reload systemd to pick up new service files
-  safe_systemctl daemon-reload
-
-  # If both web servers selected, change Apache to 8080 BEFORE starting services to avoid port 80 conflicts
-  if [ "$INSTALL_NGINX" = "yes" ] && [ "$INSTALL_APACHE" = "yes" ]; then
-    ensure_apache_listen_8080 && APACHE_MOVED_TO_8080="yes"
-  fi
-
-  # Verify nginx installation and start service (start nginx first)
+  # Start/enable services and handle port conflicts
   if [ "$INSTALL_NGINX" = "yes" ]; then
-    if ! command -v nginx >/dev/null 2>&1; then
-      echo "[ERROR] nginx binary not found after installation."
-      return 1
-    fi
     enable_and_start_service "$NGINX_SERVICE"
   fi
-
-  # Start apache service (will already be on 8080 if both were selected)
   if [ "$INSTALL_APACHE" = "yes" ]; then
-    # If only Apache is selected but port 80 is busy (or nginx installed), proactively move Apache to 8080
-    if [ "$INSTALL_NGINX" != "yes" ]; then
-      local port80_busy="no"
-      if is_port_in_use 80; then port80_busy="yes"; fi
-      if command -v nginx >/dev/null 2>&1; then port80_busy="yes"; fi
-      if [ "$port80_busy" = "yes" ]; then
-        ensure_apache_listen_8080 && APACHE_MOVED_TO_8080="yes"
-      fi
+    local port80_busy="no"
+    if is_port_in_use 80 || [ "$INSTALL_NGINX" = "yes" ]; then port80_busy="yes"; fi
+    if [ "$port80_busy" = "yes" ]; then
+      ensure_apache_listen_8080 && APACHE_MOVED_TO_8080="yes"
     fi
-    if ! enable_and_start_service "$APACHE_SERVICE"; then
-      log "[ERROR] Failed to start $APACHE_SERVICE. Try: systemctl status $APACHE_SERVICE && journalctl -xeu $APACHE_SERVICE"
-      if command -v apachectl >/dev/null 2>&1; then
-        apachectl configtest >/dev/null 2>&1 || log "[ERROR] Apache config test failed. Fix configs and retry."
-      fi
-      # If nginx was also installed, remind about possible port 80 conflict
-      if [ "$INSTALL_NGINX" = "yes" ]; then
-        log "[HINT] If both nginx and apache are present, ensure Apache is on 8080 to avoid port 80 conflicts."
-      fi
-    fi
+    enable_and_start_service "$APACHE_SERVICE" || true
   fi
+}
+
+check_disk_space() {
+  local need_kb=102400 # ~100MB
+  for mp in / /etc /var; do
+    local free
+    free=$(df -Pk "$mp" | awk 'NR==2{print $4}')
+    if [ -n "$free" ] && [ "$free" -lt "$need_kb" ]; then
+      preflight_add_fail "Low disk space on $mp (<100MB). Free space before proceeding."
+    fi
+  done
+
 }
 
 detect_tls_certs() {
@@ -2498,78 +2438,34 @@ main() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --dry-run)
-        DRY_RUN=1
-        log "Running in dry-run mode. No changes will be applied."
-        ;;
+        DRY_RUN=1; log "Running in dry-run mode. No changes will be applied." ;;
       --preflight-only)
-        PREFLIGHT_ONLY=1
-        log "Running in preflight-only mode. No changes will be applied."
-        ;;
-      --skip-globals|-sg)
-        SKIP_GLOBALS=1
-        ;;
+        PREFLIGHT_ONLY=1; log "Running in preflight-only mode. No changes will be applied." ;;
+      -sg)
+        SKIP_GLOBALS=1 ;;
       --auto|-a)
-        AUTO_ALL=1
-        SKIP_PROMPTS=1
-        SERVER_MODE="both"
-        INSTALL_NGINX="yes"
-        INSTALL_APACHE="yes"
-        ;;
-      --auto-webserver|-aw)
-        AUTO_WEBSERVER="both"
-        SKIP_WEB_PROMPTS=1
-        ;;
-      --auto-webserver=*|-aw=*)
-        AUTO_WEBSERVER="${1#*=}"
-        SKIP_WEB_PROMPTS=1
-        ;;
+        AUTO_ALL=1; SKIP_PROMPTS=1; SERVER_MODE="both"; INSTALL_NGINX="yes"; INSTALL_APACHE="yes" ;;
       -aw)
-        # Support -aw nginx or -aw=nginx styles
-        if [[ -n "${2:-}" && ! "$2" =~ ^- ]]; then
-          AUTO_WEBSERVER="$2"; shift
-        else
-          AUTO_WEBSERVER="both"
-        fi
-        SKIP_WEB_PROMPTS=1
-        ;;
+        SKIP_WEB_PROMPTS=1; AUTO_WEBSERVER="both" ;;
       -nginx)
-        AUTO_WEBSERVER="nginx"
-        SKIP_WEB_PROMPTS=1
-        ;;
+        AUTO_WEBSERVER="nginx"; SKIP_WEB_PROMPTS=1 ;;
       -apache)
-        AUTO_WEBSERVER="apache"
-        SKIP_WEB_PROMPTS=1
-        ;;
-      --auto-c2|-ac)
-        AUTO_C2=1
-        SKIP_C2_PROMPTS=1
-        ;;
+        AUTO_WEBSERVER="apache"; SKIP_WEB_PROMPTS=1 ;;
+      -both)
+        AUTO_WEBSERVER="both"; SKIP_WEB_PROMPTS=1 ;;
+      -ac)
+        AUTO_C2=1; SKIP_C2_PROMPTS=1 ;;
       -opsec)
-        AUTO_OPSEC=1
-        SKIP_OPSEC_PROMPTS=1
-        ;;
+        AUTO_OPSEC=1; SKIP_OPSEC_PROMPTS=1 ;;
       --harden|-harden)
-        HARDEN_REQUESTED=1
-        HARDEN_TARGET="both"
-        ;;
+        HARDEN_REQUESTED=1; HARDEN_TARGET="both" ;;
       --harden=*|-harden=*)
-        HARDEN_REQUESTED=1
-        HARDEN_TARGET="${1#*=}"
-        HARDEN_TARGET=$(echo "$HARDEN_TARGET" | tr 'A-Z' 'a-z')
-        case "$HARDEN_TARGET" in
-          ssh|web|both) : ;;
-          *) echo "[ERROR] Invalid value for --harden: $HARDEN_TARGET (use ssh|web|both)" >&2; print_help; exit 1 ;;
-        esac
-        ;;
+        HARDEN_REQUESTED=1; HARDEN_TARGET="${1#*=}"; HARDEN_TARGET=$(echo "$HARDEN_TARGET" | tr 'A-Z' 'a-z');
+        case "$HARDEN_TARGET" in ssh|web|both) : ;; *) echo "[ERROR] Invalid value for --harden: $HARDEN_TARGET (use ssh|web|both)" >&2; print_help; exit 1 ;; esac ;;
       -h|--help|\?|\-\?)
-        print_help; exit 0
-        ;;
+        print_help; exit 0 ;;
       *)
-        echo "[ERROR] Unknown argument: $1" >&2
-        echo >&2
-        print_help
-        exit 1
-        ;;
+        echo "[ERROR] Unknown or unsupported argument: $1" >&2; echo; print_help; exit 1 ;;
     esac
     shift
   done
@@ -2610,7 +2506,7 @@ main() {
         INSTALL_NGINX="yes"; INSTALL_APACHE="no" ;;
       apache)
         INSTALL_NGINX="no"; INSTALL_APACHE="yes" ;;
-      *) error "Invalid value for --auto-webserver: $AUTO_WEBSERVER (use nginx|apache|both)" ;;
+  *) error "Invalid value for -aw selection: $AUTO_WEBSERVER (use nginx|apache|both)" ;;
     esac
     if [[ "${SERVER_MODE:-}" != "both" ]]; then
       SERVER_MODE="web"
@@ -2678,13 +2574,13 @@ main() {
     log "${_tags}All interactive prompts are disabled (--auto). Using defaults for all modules."
   else
     if [ "$SKIP_GLOBALS" -eq 1 ]; then
-      log "${_tags}Skipping global prompts and steps (--skip-globals). Will apply only module-specific configs implied by flags and then summarize."
+  log "${_tags}Skipping global prompts and steps (-sg). Will apply only module-specific configs implied by flags and then summarize."
     fi
     if [ "$SKIP_WEB_PROMPTS" -eq 1 ]; then
-      log "${_tags}Skipping Web module prompts (--auto-webserver=${AUTO_WEBSERVER:-both}). Using defaults for web setup."
+      log "${_tags}Skipping Web module prompts (selected: ${AUTO_WEBSERVER:-both}). Using defaults for web setup."
     fi
     if [ "$SKIP_C2_PROMPTS" -eq 1 ]; then
-      log "${_tags}Skipping C2 module prompts (--auto-c2). Using defaults for C2 setup."
+      log "${_tags}Skipping C2 module prompts (-ac). Using defaults for C2 setup."
     fi
     if [ "$SKIP_OPSEC_PROMPTS" -eq 1 ]; then
       log "${_tags}Skipping OpSec prompts (-opsec). Using default PatchMe/PurgeMe schedules."
@@ -2961,7 +2857,7 @@ main() {
     fi
   fi
 
-  # Prompts for all modes (skip when --auto or --skip-globals)
+  # Prompts for all modes (skip when --auto or -sg)
   if [ "$SKIP_PROMPTS" -eq 0 ] && [ "$SKIP_GLOBALS" -eq 0 ]; then
     SSH_ALLOWED_IP=$(prompt_ip "Enter the IP address allowed to SSH into the server" "$SSH_ALLOWED_IP")
     IPV6_ENABLED=$(prompt_yesno "Enable IPv6 firewall support? (yes/no)" "$IPV6_ENABLED")
@@ -3104,7 +3000,7 @@ main() {
     fi
   fi
 
-  # Main global steps (skip when --skip-globals)
+  # Main global steps (skip when -sg)
   if [ "$SKIP_GLOBALS" -eq 0 ]; then
     setup_firewall
     setup_fail2ban
@@ -3116,14 +3012,14 @@ main() {
     harden_tmp
     apply_ip_blocklists
   else
-    log "Skipping global configuration steps (--skip-globals)."
+  log "Skipping global configuration steps (-sg)."
   fi
 
   # If -opsec was specified in a combined run, set up PatchMe/PurgeMe now without prompting
   if [ "$AUTO_OPSEC" -eq 1 ] && [ "$OPSEC_ONLY" -eq 0 ]; then
     setup_patchme_purgeme
   fi
-  # If enabled via prompts (not skipped) apply PatchMe/PurgeMe; --skip-globals doesn't disable opsec
+  # If enabled via prompts (not skipped) apply PatchMe/PurgeMe; -sg doesn't disable opsec
   if [ "$ENABLE_PATCHME" = "yes" ] || [ "$ENABLE_PURGEME" = "yes" ]; then
     setup_patchme_purgeme
   fi
