@@ -15,6 +15,7 @@ SKIP_PROMPTS=0
 SKIP_WEB_PROMPTS=0
 SKIP_C2_PROMPTS=0
 SKIP_OPSEC_PROMPTS=0
+SKIP_GLOBALS=0
 
 # --- Scheduling helpers (daily/weekly/monthly) ---
 ROLLBACK_SCRIPT="./hotbox_rollback.sh"
@@ -154,6 +155,7 @@ Usage:
 Flags:
   --dry-run                 Preview actions without applying changes
   --preflight-only          Run preflight checks and exit (no changes)
+  --skip-globals, -sg       Apply only module-specific configs implied by flags (web/C2/opsec) and skip global prompts/steps; still prints summary
   --auto, -a                Non-interactive: mode=both, install nginx+apache, C2 defaults
   --auto-webserver[=val], -aw[=val]  Non-interactive: web-only; val: nginx|apache|both (default: both)
   -nginx                    Shortcut for --auto-webserver=nginx
@@ -2423,6 +2425,9 @@ main() {
         PREFLIGHT_ONLY=1
         log "Running in preflight-only mode. No changes will be applied."
         ;;
+      --skip-globals|-sg)
+        SKIP_GLOBALS=1
+        ;;
       --auto|-a)
         AUTO_ALL=1
         SKIP_PROMPTS=1
@@ -2592,6 +2597,9 @@ main() {
   if [ "$SKIP_PROMPTS" -eq 1 ]; then
     log "${_tags}All interactive prompts are disabled (--auto). Using defaults for all modules."
   else
+    if [ "$SKIP_GLOBALS" -eq 1 ]; then
+      log "${_tags}Skipping global prompts and steps (--skip-globals). Will apply only module-specific configs implied by flags and then summarize."
+    fi
     if [ "$SKIP_WEB_PROMPTS" -eq 1 ]; then
       log "${_tags}Skipping Web module prompts (--auto-webserver=${AUTO_WEBSERVER:-both}). Using defaults for web setup."
     fi
@@ -2873,8 +2881,8 @@ main() {
     fi
   fi
 
-  # Prompts for all modes
-  if [ "$SKIP_PROMPTS" -eq 0 ]; then
+  # Prompts for all modes (skip when --auto or --skip-globals)
+  if [ "$SKIP_PROMPTS" -eq 0 ] && [ "$SKIP_GLOBALS" -eq 0 ]; then
     SSH_ALLOWED_IP=$(prompt_ip "Enter the IP address allowed to SSH into the server" "$SSH_ALLOWED_IP")
     IPV6_ENABLED=$(prompt_yesno "Enable IPv6 firewall support? (yes/no)" "$IPV6_ENABLED")
     FIREWALL_BACKEND=$(prompt_firewall_backend "Choose firewall backend" "$FIREWALL_BACKEND")
@@ -3016,22 +3024,29 @@ main() {
     fi
   fi
 
-  # Main
-  setup_firewall
-  setup_fail2ban
-  # Apply SSH hardening in common phase if requested and not in harden-only path
-  if [ "$HARDEN_REQUESTED" -eq 1 ] && { [ "$HARDEN_TARGET" = "ssh" ] || [ "$HARDEN_TARGET" = "both" ]; }; then
-    harden_ssh
+  # Main global steps (skip when --skip-globals)
+  if [ "$SKIP_GLOBALS" -eq 0 ]; then
+    setup_firewall
+    setup_fail2ban
+    # Apply SSH hardening in common phase if requested and not in harden-only path
+    if [ "$HARDEN_REQUESTED" -eq 1 ] && { [ "$HARDEN_TARGET" = "ssh" ] || [ "$HARDEN_TARGET" = "both" ]; }; then
+      harden_ssh
+    fi
+    setup_auditd
+    harden_tmp
+    apply_ip_blocklists
+  else
+    log "Skipping global configuration steps (--skip-globals)."
   fi
-  setup_auditd
-  harden_tmp
-  apply_ip_blocklists
 
   # If -opsec was specified in a combined run, set up PatchMe/PurgeMe now without prompting
   if [ "$AUTO_OPSEC" -eq 1 ] && [ "$OPSEC_ONLY" -eq 0 ]; then
     setup_patchme_purgeme
   fi
-  setup_patchme_purgeme
+  # If enabled via prompts (not skipped) apply PatchMe/PurgeMe; --skip-globals doesn't disable opsec
+  if [ "$ENABLE_PATCHME" = "yes" ] || [ "$ENABLE_PURGEME" = "yes" ]; then
+    setup_patchme_purgeme
+  fi
 
   log "Hotbox hardening complete."
     summarize_services_ports
