@@ -1483,6 +1483,15 @@ harden_ssh() {
   local sshd_main="/etc/ssh/sshd_config"
   local dropdir="/etc/ssh/sshd_config.d"
   local dropfile="$dropdir/99-hotbox-hardening.conf"
+  # Pre-checks to avoid noisy errors on minimal systems
+  if ! command -v sshd >/dev/null 2>&1 && [ ! -f "$sshd_main" ]; then
+    log "[WARN] OpenSSH server not detected (sshd not found) and $sshd_main missing; skipping SSH hardening."
+    return 0
+  fi
+  if [ ! -f "$sshd_main" ] && [ ! -d "$dropdir" ]; then
+    log "[WARN] Neither $sshd_main nor $dropdir exists; skipping SSH hardening."
+    return 0
+  fi
   backup_file "$sshd_main"
   [ -d "$dropdir" ] && backup_file "$dropdir"
 
@@ -1527,6 +1536,8 @@ harden_ssh() {
         log "[ERROR] sshd -t failed; reverting changes."
         create_rollback_script; bash "$ROLLBACK_SCRIPT" || true
       fi
+    else
+      log "[WARN] sshd not installed; wrote configs but cannot validate/reload."
     fi
   fi
 }
