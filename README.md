@@ -2,7 +2,7 @@
 
 ## Overview
 
-**Hotbox** is a comprehensive Linux server hardening script designed to improve the security posture of any Linux "box." Originally tailored for Command and Control (C2) servers, Hotbox offers modular, cross-platform hardening features that benefit all Linux servers — from web servers to VPN gateways.
+**Hotbox** is a comprehensive Linux server hardening script designed to improve the security posture of any Linux system. Originally tailored for Command and Control (C2) servers, Hotbox offers modular, cross-platform hardening features that benefit all Linux servers from web servers to VPN gateways.
 
 <details>
 <summary><strong>Features</strong> — click to expand</summary>
@@ -118,22 +118,22 @@ All C2 features are implemented to be idempotent where practical (drop-in config
 Important behavior:
 - Module-specific automation flags skip prompts only for that module. Other prompts still appear unless you use `--auto` (full non-interactive).
 - Examples:
-   - `-aw` or `--auto-webserver=nginx` skips web prompts, but you'll still be asked global questions (SSH_ALLOWED_IP, IPv6, firewall backend, Fail2ban, etc.).
+   - `-aw` skips web prompts (combine with `-nginx`, `-apache`, or `-both`), but you'll still be asked global questions (SSH_ALLOWED_IP, IPv6, firewall backend, Fail2ban, etc.).
    - `-ac` skips C2 prompts only; global prompts still appear.
    - `-opsec` enables PatchMe/PurgeMe without prompting for their schedules when combined with other flags; defaults are applied.
 
-- --skip-globals (short: -sg)
-   - Apply only the module-specific configs implied by your flags (Web via `--auto-webserver`, C2 via `--auto-c2`, OpSec via `-opsec`).
+- -sg (skip-globals)
+   - Apply only the module-specific configs implied by your flags (Web via `-aw` with selection flags, C2 via `-ac`, OpSec via `-opsec`).
    - Skips all remaining global prompts and global configuration steps (firewall setup, Fail2ban, auditd, /tmp hardening, IP blocklists, and optional SSH hardening).
    - Still prints the post-run summary if anything was applied so you can see what’s active.
    - Combine with `--dry-run` or `--preflight-only` as needed.
    - Examples:
-   - `user@hotbox$ sudo ./hotbox.sh --auto-webserver=nginx --skip-globals`
-   - `user@hotbox$ sudo ./hotbox.sh --auto-c2 --skip-globals`
-   - `user@hotbox$ sudo ./hotbox.sh -opsec --auto-webserver=nginx --skip-globals`
+   - `user@hotbox$ sudo ./hotbox.sh -aw -nginx -sg`
+   - `user@hotbox$ sudo ./hotbox.sh -ac -sg`
+   - `user@hotbox$ sudo ./hotbox.sh -opsec -aw -nginx -sg`
 
 Example startup notices (with tags):
-- `[DRY-RUN] [PREFLIGHT] Skipping Web module prompts (--auto-webserver=nginx). Using defaults for web setup.`
+- `[DRY-RUN] [PREFLIGHT] Skipping Web module prompts (selected: nginx). Using defaults for web setup.`
 - `[DRY-RUN] Skipping OpSec prompts (-opsec). Using default PatchMe/PurgeMe schedules.`
 - `All interactive prompts are disabled (--auto). Using defaults for all modules.`
 
@@ -145,26 +145,23 @@ Example startup notices (with tags):
    - `user@hotbox$ sudo ./hotbox.sh --auto --dry-run`
    - `user@hotbox$ sudo ./hotbox.sh -a`
 
-- --auto-webserver[=nginx|apache|both] (short: -aw[=val])
-   - Web-only automation. If no value is provided, defaults to `both`.
-   - Short forms: `-nginx` or `-apache`.
+- -aw (with -nginx | -apache | -both)
+   - Web-only automation. If only `-aw` is provided, defaults to `-both`.
+   - Select a specific server via `-nginx`, `-apache`, or `-both`.
    - Skips only web prompts; other global prompts still appear unless combined with `--auto`.
    - Examples:
-   - `user@hotbox$ sudo ./hotbox.sh --auto-webserver` (installs both)
-   - `user@hotbox$ sudo ./hotbox.sh --auto-webserver=nginx`
-   - `user@hotbox$ sudo ./hotbox.sh -aw apache`
-   - `user@hotbox$ sudo ./hotbox.sh -aw=nginx`
-   - `user@hotbox$ sudo ./hotbox.sh -aw` (defaults to both)
-   - `user@hotbox$ sudo ./hotbox.sh -apache`
-   - `user@hotbox$ sudo ./hotbox.sh -nginx`
+   - `user@hotbox$ sudo ./hotbox.sh -aw` (installs both)
+   - `user@hotbox$ sudo ./hotbox.sh -aw -nginx`
+   - `user@hotbox$ sudo ./hotbox.sh -aw -apache`
+   - `user@hotbox$ sudo ./hotbox.sh -aw -both`
    - Combined example (skip web + opsec prompts, keep others interactive):
-   - `user@hotbox$ sudo ./hotbox.sh -opsec --auto-webserver=nginx`
+   - `user@hotbox$ sudo ./hotbox.sh -opsec -aw -nginx`
 
-- --auto-c2 (short: -ac)
+- -ac
    - C2-only automation with defaults (port 4444, not localhost-only, no extras).
    - Skips only C2 prompts; other global prompts still appear unless combined with `--auto`.
    - Examples:
-   - `user@hotbox$ sudo ./hotbox.sh --auto-c2`
+   - `user@hotbox$ sudo ./hotbox.sh -ac`
    - `user@hotbox$ sudo ./hotbox.sh -ac`
 
 - -opsec
@@ -173,9 +170,9 @@ Example startup notices (with tags):
    - Can also be combined with other automation flags to add PatchMe/PurgeMe alongside those operations. In combined runs, Hotbox applies default PatchMe/PurgeMe schedules without prompting.
    - Examples:
    - `user@hotbox$ sudo ./hotbox.sh -opsec`
-      - `user@hotbox$ sudo ./hotbox.sh -opsec --auto-webserver=nginx`
-      - `user@hotbox$ sudo ./hotbox.sh --auto -opsec`
-      - `user@hotbox$ sudo ./hotbox.sh -opsec --auto-webserver=nginx --skip-globals`
+   - `user@hotbox$ sudo ./hotbox.sh -opsec -aw -nginx`
+   - `user@hotbox$ sudo ./hotbox.sh --auto -opsec`
+   - `user@hotbox$ sudo ./hotbox.sh -opsec -aw -nginx -sg`
 
 - --harden[=ssh|web|both] (short: -harden[=val])
    - Apply hardening modules without running full setup. Default is `both`.
@@ -191,7 +188,7 @@ Example startup notices (with tags):
    - `SUMMARY_HOST_OVERRIDE` to force summary host (e.g., on VPS/NAT):
       - `user@hotbox$ SUMMARY_HOST_OVERRIDE=203.0.113.10 sudo ./hotbox.sh --auto`
    - `SSH_ALLOWED_IP`, `FIREWALL_BACKEND`, `IPV6_ENABLED` to predefine common choices:
-   - `user@hotbox$ sudo SSH_ALLOWED_IP=203.0.113.20 FIREWALL_BACKEND=iptables IPV6_ENABLED=yes ./hotbox.sh --auto-c2`
+   - `user@hotbox$ sudo SSH_ALLOWED_IP=203.0.113.20 FIREWALL_BACKEND=iptables IPV6_ENABLED=yes ./hotbox.sh -ac`
    - `FAIL2BAN_BANTIME`, `FAIL2BAN_MAXRETRY` to tweak Fail2ban without prompts.
 
 </details>
