@@ -115,6 +115,18 @@ All C2 features are implemented to be idempotent where practical (drop-in config
 
 ## Automation flags
 
+Important behavior:
+- Module-specific automation flags skip prompts only for that module. Other prompts still appear unless you use `--auto` (full non-interactive).
+- Examples:
+   - `-aw` or `--auto-webserver=nginx` skips web prompts, but you'll still be asked global questions (SSH_ALLOWED_IP, IPv6, firewall backend, Fail2ban, etc.).
+   - `-ac` skips C2 prompts only; global prompts still appear.
+   - `-opsec` enables PatchMe/PurgeMe without prompting for their schedules when combined with other flags; defaults are applied.
+
+Example startup notices (with tags):
+- `[DRY-RUN] [PREFLIGHT] Skipping Web module prompts (--auto-webserver=nginx). Using defaults for web setup.`
+- `[DRY-RUN] Skipping OpSec prompts (-opsec). Using default PatchMe/PurgeMe schedules.`
+- `All interactive prompts are disabled (--auto). Using defaults for all modules.`
+
 - --auto (short: -a)
    - Installs both webservers (nginx + apache) and configures C2 defaults; sets mode to "both" and skips interactive prompts.
    - Combine with `--dry-run` or `--preflight-only` for safe CI flows.
@@ -126,6 +138,7 @@ All C2 features are implemented to be idempotent where practical (drop-in config
 - --auto-webserver[=nginx|apache|both] (short: -aw[=val])
    - Web-only automation. If no value is provided, defaults to `both`.
    - Short forms: `-nginx` or `-apache`.
+   - Skips only web prompts; other global prompts still appear unless combined with `--auto`.
    - Examples:
    - `user@hotbox$ sudo ./hotbox.sh --auto-webserver` (installs both)
    - `user@hotbox$ sudo ./hotbox.sh --auto-webserver=nginx`
@@ -134,9 +147,12 @@ All C2 features are implemented to be idempotent where practical (drop-in config
    - `user@hotbox$ sudo ./hotbox.sh -aw` (defaults to both)
    - `user@hotbox$ sudo ./hotbox.sh -apache`
    - `user@hotbox$ sudo ./hotbox.sh -nginx`
+   - Combined example (skip web + opsec prompts, keep others interactive):
+   - `user@hotbox$ sudo ./hotbox.sh -opsec --auto-webserver=nginx`
 
 - --auto-c2 (short: -ac)
    - C2-only automation with defaults (port 4444, not localhost-only, no extras).
+   - Skips only C2 prompts; other global prompts still appear unless combined with `--auto`.
    - Examples:
    - `user@hotbox$ sudo ./hotbox.sh --auto-c2`
    - `user@hotbox$ sudo ./hotbox.sh -ac`
@@ -144,7 +160,7 @@ All C2 features are implemented to be idempotent where practical (drop-in config
 - -opsec
    - Enables PatchMe and PurgeMe with default weekly schedules.
    - Standalone opsec-only mode: when used by itself (without other automation flags), Hotbox will only configure PatchMe/PurgeMe and exit. It skips C2/Web setup and network checks.
-   - Can also be combined with other automation flags to add PatchMe/PurgeMe alongside those operations.
+   - Can also be combined with other automation flags to add PatchMe/PurgeMe alongside those operations. In combined runs, Hotbox applies default PatchMe/PurgeMe schedules without prompting.
    - Examples:
    - `user@hotbox$ sudo ./hotbox.sh -opsec`
       - `user@hotbox$ sudo ./hotbox.sh -opsec --auto-webserver=nginx`
