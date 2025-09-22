@@ -95,7 +95,6 @@ check_root() {
 }
 
 check_network() {
-  # Simple network check
   if ! ping -c1 -W1 9.9.9.9 &>/dev/null; then
     error "No network connectivity detected. Please check your connection."
   fi
@@ -177,6 +176,7 @@ Examples:
   user@hotbox$ sudo ./hotbox.sh -harden=web
   user@hotbox$ sudo ./hotbox.sh --harden
   user@hotbox$ SUMMARY_HOST_OVERRIDE=203.0.113.10 sudo ./hotbox.sh --auto
+- When running with --dry-run or --preflight-only, log messages are prefixed with [DRY-RUN] and/or [PREFLIGHT] to indicate context.
 EOF
 }
 
