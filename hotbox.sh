@@ -12,6 +12,9 @@ DRY_RUN=0
 PREFLIGHT_ONLY=0
 BACKUP_DIR="/root/hotbox_backups_$(date +%Y%m%d%H%M%S)"
 SKIP_PROMPTS=0
+SKIP_WEB_PROMPTS=0
+SKIP_C2_PROMPTS=0
+SKIP_OPSEC_PROMPTS=0
 
 # --- Scheduling helpers (daily/weekly/monthly) ---
 ROLLBACK_SCRIPT="./hotbox_rollback.sh"
@@ -2429,11 +2432,11 @@ main() {
         ;;
       --auto-webserver|-aw)
         AUTO_WEBSERVER="both"
-        SKIP_PROMPTS=1
+        SKIP_WEB_PROMPTS=1
         ;;
       --auto-webserver=*|-aw=*)
         AUTO_WEBSERVER="${1#*=}"
-        SKIP_PROMPTS=1
+        SKIP_WEB_PROMPTS=1
         ;;
       -aw)
         # Support -aw nginx or -aw=nginx styles
@@ -2442,22 +2445,23 @@ main() {
         else
           AUTO_WEBSERVER="both"
         fi
-        SKIP_PROMPTS=1
+        SKIP_WEB_PROMPTS=1
         ;;
       -nginx)
         AUTO_WEBSERVER="nginx"
-        SKIP_PROMPTS=1
+        SKIP_WEB_PROMPTS=1
         ;;
       -apache)
         AUTO_WEBSERVER="apache"
-        SKIP_PROMPTS=1
+        SKIP_WEB_PROMPTS=1
         ;;
       --auto-c2|-ac)
         AUTO_C2=1
-        SKIP_PROMPTS=1
+        SKIP_C2_PROMPTS=1
         ;;
       -opsec)
         AUTO_OPSEC=1
+        SKIP_OPSEC_PROMPTS=1
         ;;
       --harden|-harden)
         HARDEN_REQUESTED=1
@@ -2581,6 +2585,24 @@ main() {
   echo "Welcome to Hotbox - Comprehensive Linux Server Hardening Script"
   echo "----------------------------------------------------------------"
 
+  # Informative messages about prompt skipping behavior based on flags
+  local _tags=""
+  if [ "$DRY_RUN" -eq 1 ]; then _tags="${_tags}[DRY-RUN] "; fi
+  if [ "$PREFLIGHT_ONLY" -eq 1 ]; then _tags="${_tags}[PREFLIGHT] "; fi
+  if [ "$SKIP_PROMPTS" -eq 1 ]; then
+    log "${_tags}All interactive prompts are disabled (--auto). Using defaults for all modules."
+  else
+    if [ "$SKIP_WEB_PROMPTS" -eq 1 ]; then
+      log "${_tags}Skipping Web module prompts (--auto-webserver=${AUTO_WEBSERVER:-both}). Using defaults for web setup."
+    fi
+    if [ "$SKIP_C2_PROMPTS" -eq 1 ]; then
+      log "${_tags}Skipping C2 module prompts (--auto-c2). Using defaults for C2 setup."
+    fi
+    if [ "$SKIP_OPSEC_PROMPTS" -eq 1 ]; then
+      log "${_tags}Skipping OpSec prompts (-opsec). Using default PatchMe/PurgeMe schedules."
+    fi
+  fi
+
   # Harden-only early path
   if [ "$HARDEN_ONLY" -eq 1 ]; then
     if [ "$DRY_RUN" -eq 0 ]; then
@@ -2603,7 +2625,7 @@ main() {
   if [ "$OPSEC_ONLY" -eq 1 ]; then
     ENABLE_PATCHME="yes"
     ENABLE_PURGEME="yes"
-    if [ "${SKIP_PROMPTS}" -eq 0 ]; then
+    if [ "$SKIP_OPSEC_PROMPTS" -eq 0 ] && [ "${SKIP_PROMPTS}" -eq 0 ]; then
       echo "Configure PatchMe schedule"
       PATCHME_SCHEDULE=$(prompt_schedule "PatchMe" "weekly" "0" "1" "3" "1")
       echo "PatchMe will run at: $PATCHME_SCHEDULE"
@@ -2636,7 +2658,7 @@ main() {
   fi
 
   # --- Mode-based prompts ---
-  if [[ "$SERVER_MODE" == "c2" && "$SKIP_PROMPTS" -eq 0 ]]; then
+  if [[ "$SERVER_MODE" == "c2" && "$SKIP_PROMPTS" -eq 0 && "$SKIP_C2_PROMPTS" -eq 0 ]]; then
     # C2-only prompts
     C2_PORT=$(prompt_port "Enter the port number for your C2 server or service" "$C2_PORT")
     C2_LOCALONLY=$(prompt_yesno "Restrict C2 port $C2_PORT to localhost only? (yes/no)" "$C2_LOCALONLY")
@@ -2731,7 +2753,7 @@ main() {
       read -rp "Enter space-separated list of listener ports: " C2_LISTENER_PORTS
     fi
     # --- End C2-specific prompts ---
-  elif [[ "$SERVER_MODE" == "web" && "$SKIP_PROMPTS" -eq 0 ]]; then
+  elif [[ "$SERVER_MODE" == "web" && "$SKIP_PROMPTS" -eq 0 && "$SKIP_WEB_PROMPTS" -eq 0 ]]; then
     # Web-only prompts
     WEB_SERVER_CHOICE=$(prompt_webserver_choice "Would you like to install a web server? (none/nginx/apache/both)" "none")
     INSTALL_NGINX="no"
@@ -2744,7 +2766,8 @@ main() {
     esac
   elif [[ "$SERVER_MODE" == "both" && "$SKIP_PROMPTS" -eq 0 ]]; then
     # Both: ask both sets, but only once for shared prompts
-    # C2 prompts
+  # C2 prompts (conditionally skipped by SKIP_C2_PROMPTS)
+  if [ "$SKIP_C2_PROMPTS" -eq 0 ]; then
     C2_PORT=$(prompt_port "Enter the port number for your C2 server or service" "$C2_PORT")
     C2_LOCALONLY=$(prompt_yesno "Restrict C2 port $C2_PORT to localhost only? (yes/no)" "$C2_LOCALONLY")
     C2_RANDOMIZE_PORT=$(prompt_yesno "Enable port randomization for C2? (yes/no)" "no")
@@ -2835,16 +2858,19 @@ main() {
     if [ "$C2_MULTI_LISTENER" = "yes" ]; then
       read -rp "Enter space-separated list of listener ports: " C2_LISTENER_PORTS
     fi
-    # Web prompts
-    WEB_SERVER_CHOICE=$(prompt_webserver_choice "Would you like to install a web server? (none/nginx/apache/both)" "none")
-    INSTALL_NGINX="no"
-    INSTALL_APACHE="no"
-    case "$WEB_SERVER_CHOICE" in
-      nginx) INSTALL_NGINX="yes" ;;
-      apache) INSTALL_APACHE="yes" ;;
-      both) INSTALL_NGINX="yes"; INSTALL_APACHE="yes" ;;
-      *) INSTALL_NGINX="no"; INSTALL_APACHE="no" ;;
-    esac
+    fi
+    # Web prompts (conditionally skipped by SKIP_WEB_PROMPTS)
+    if [ "$SKIP_WEB_PROMPTS" -eq 0 ]; then
+      WEB_SERVER_CHOICE=$(prompt_webserver_choice "Would you like to install a web server? (none/nginx/apache/both)" "none")
+      INSTALL_NGINX="no"
+      INSTALL_APACHE="no"
+      case "$WEB_SERVER_CHOICE" in
+        nginx) INSTALL_NGINX="yes" ;;
+        apache) INSTALL_APACHE="yes" ;;
+        both) INSTALL_NGINX="yes"; INSTALL_APACHE="yes" ;;
+        *) INSTALL_NGINX="no"; INSTALL_APACHE="no" ;;
+      esac
+    fi
   fi
 
   # Prompts for all modes
@@ -2908,20 +2934,28 @@ main() {
         echo "Invalid input, enter an integer."
       fi
     done
-    ENABLE_PATCHME=$(prompt_yesno "Enable PatchMe (automated updates and reboot)? (yes/no)" "$ENABLE_PATCHME")
-    if [ "$ENABLE_PATCHME" = "yes" ]; then
-      echo "Configure PatchMe schedule"
-      PATCHME_SCHEDULE=$(prompt_schedule "PatchMe" "weekly" "0" "1" "3" "1")
-      echo "PatchMe will run at: $PATCHME_SCHEDULE"
-    fi
-    ENABLE_PURGEME=$(prompt_yesno "Enable PurgeMe (automated log cleanup)? (yes/no)" "$ENABLE_PURGEME")
-    if [ "$ENABLE_PURGEME" = "yes" ]; then
-      echo "Configure PurgeMe schedule"
-      PURGEME_SCHEDULE=$(prompt_schedule "PurgeMe" "weekly" "0" "1" "4" "1")
-      echo "PurgeMe will run at: $PURGEME_SCHEDULE"
+    if [ "$SKIP_OPSEC_PROMPTS" -eq 0 ]; then
+      ENABLE_PATCHME=$(prompt_yesno "Enable PatchMe (automated updates and reboot)? (yes/no)" "$ENABLE_PATCHME")
+      if [ "$ENABLE_PATCHME" = "yes" ]; then
+        echo "Configure PatchMe schedule"
+        PATCHME_SCHEDULE=$(prompt_schedule "PatchMe" "weekly" "0" "1" "3" "1")
+        echo "PatchMe will run at: $PATCHME_SCHEDULE"
+      fi
+      ENABLE_PURGEME=$(prompt_yesno "Enable PurgeMe (automated log cleanup)? (yes/no)" "$ENABLE_PURGEME")
+      if [ "$ENABLE_PURGEME" = "yes" ]; then
+        echo "Configure PurgeMe schedule"
+        PURGEME_SCHEDULE=$(prompt_schedule "PurgeMe" "weekly" "0" "1" "4" "1")
+        echo "PurgeMe will run at: $PURGEME_SCHEDULE"
+      fi
     fi
   else
     # Non-interactive: ensure sane defaults already set, nothing to prompt
+    :
+  fi
+
+  # If opsec flags were provided in a combined run and prompts were skipped, ensure schedules exist
+  if [ "$AUTO_OPSEC" -eq 1 ] && [ "$OPSEC_ONLY" -eq 0 ] && [ "$SKIP_OPSEC_PROMPTS" -eq 1 ]; then
+    # Keep existing defaults unless overridden earlier
     :
   fi
 
@@ -2992,6 +3026,11 @@ main() {
   setup_auditd
   harden_tmp
   apply_ip_blocklists
+
+  # If -opsec was specified in a combined run, set up PatchMe/PurgeMe now without prompting
+  if [ "$AUTO_OPSEC" -eq 1 ] && [ "$OPSEC_ONLY" -eq 0 ]; then
+    setup_patchme_purgeme
+  fi
   setup_patchme_purgeme
 
   log "Hotbox hardening complete."
