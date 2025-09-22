@@ -41,6 +41,7 @@ PATCHME_SCHEDULE="0 3 * * 0"   # Sundays 3AM
 ENABLE_PURGEME="no"
 PURGEME_SCHEDULE="0 4 * * 0"   # Sundays 4AM
 SUMMARY_USE_FQDN="no"
+APACHE_MOVED_TO_8080="no"
 
 ### Helper Functions ###
 
@@ -281,8 +282,21 @@ safe_systemctl() {
   # Usage: safe_systemctl <subcommand> [args...]
   local subcmd="$1"; shift || true
   if has_systemd; then
-    run_cmd systemctl "$subcmd" "$@"
-    return $?
+    local svc_hint="${1:-}"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[DRY-RUN] systemctl $subcmd $*"
+      return 0
+    fi
+    # Run systemctl directly to avoid set -e aborts; capture and log on failure
+    if ! systemctl "$subcmd" "$@"; then
+      if [ -n "$svc_hint" ]; then
+        log "[ERROR] systemctl $subcmd $svc_hint failed. See: systemctl status $svc_hint && journalctl -xeu $svc_hint"
+      else
+        log "[ERROR] systemctl $subcmd failed. Use journalctl/systemctl for details."
+      fi
+      return 1
+    fi
+    return 0
   fi
 
   # Fallbacks for non-systemd environments
@@ -354,8 +368,51 @@ safe_systemctl() {
 
 safe_enable_and_start() {
   local svc="$1"
-  safe_systemctl enable "$svc"
-  safe_systemctl start "$svc"
+  local _err=0
+  safe_systemctl enable "$svc" || _err=1
+  safe_systemctl start "$svc" || _err=1
+  if [ "$_err" -ne 0 ]; then
+    log "[WARN] Service '$svc' reported errors during enable/start. Proceeding."
+  fi
+  return 0
+}
+
+# Ensure Apache listens on 8080 idempotently (avoid duplicate lines)
+ensure_apache_listen_8080() {
+  local conf
+  if [[ "$PKG_MGR" == "apt" ]]; then
+    conf="/etc/apache2/ports.conf"
+  else
+    conf="/etc/httpd/conf/httpd.conf"
+  fi
+  if [ ! -f "$conf" ]; then
+    log "[WARN] Expected Apache config $conf not found; cannot change listen port automatically."
+    return 1
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would ensure Apache listens on 8080 in $conf (idempotent)"
+    return 0
+  fi
+  local changed=0
+  if grep -qE '^Listen[[:space:]]+8080(\b|$)' "$conf"; then
+    if grep -qE '^Listen[[:space:]]+80(\b|$)' "$conf"; then
+      sed -i -E '/^Listen[[:space:]]+80(\b|$)/d' "$conf"
+      changed=1
+    fi
+  else
+    if grep -qE '^Listen[[:space:]]+80(\b|$)' "$conf"; then
+      sed -i -E 's/^Listen[[:space:]]+80(\b.*)?/Listen 8080/' "$conf"
+    else
+      echo 'Listen 8080' >> "$conf"
+    fi
+    changed=1
+  fi
+  if [ "$changed" -eq 1 ]; then
+    log "Apache configured to listen on port 8080"
+  else
+    log "Apache already configured to listen on 8080"
+  fi
+  return 0
 }
 
 check_disk_space() {
@@ -1239,17 +1296,7 @@ install_webservers() {
 
   # If both web servers selected, change Apache to 8080 BEFORE starting services to avoid port 80 conflicts
   if [ "$INSTALL_NGINX" = "yes" ] && [ "$INSTALL_APACHE" = "yes" ]; then
-    if [[ "$PKG_MGR" == "apt" ]]; then
-      APACHE_CONF="/etc/apache2/ports.conf"
-    else
-      APACHE_CONF="/etc/httpd/conf/httpd.conf"
-    fi
-    if [ "$DRY_RUN" -eq 1 ]; then
-      echo "[DRY-RUN] Would run: sed -i 's/^Listen 80/Listen 8080/' $APACHE_CONF"
-    else
-      sed -i 's/^Listen 80/Listen 8080/' "$APACHE_CONF" || log "[ERROR] Failed to change Apache port in $APACHE_CONF"
-      log "Apache configured to listen on port 8080"
-    fi
+    ensure_apache_listen_8080 && APACHE_MOVED_TO_8080="yes"
   fi
 
   # Verify nginx installation and start service (start nginx first)
@@ -1263,7 +1310,25 @@ install_webservers() {
 
   # Start apache service (will already be on 8080 if both were selected)
   if [ "$INSTALL_APACHE" = "yes" ]; then
-    enable_and_start_service "$APACHE_SERVICE"
+    # If only Apache is selected but port 80 is busy (or nginx installed), proactively move Apache to 8080
+    if [ "$INSTALL_NGINX" != "yes" ]; then
+      local port80_busy="no"
+      if is_port_in_use 80; then port80_busy="yes"; fi
+      if command -v nginx >/dev/null 2>&1; then port80_busy="yes"; fi
+      if [ "$port80_busy" = "yes" ]; then
+        ensure_apache_listen_8080 && APACHE_MOVED_TO_8080="yes"
+      fi
+    fi
+    if ! enable_and_start_service "$APACHE_SERVICE"; then
+      log "[ERROR] Failed to start $APACHE_SERVICE. Try: systemctl status $APACHE_SERVICE && journalctl -xeu $APACHE_SERVICE"
+      if command -v apachectl >/dev/null 2>&1; then
+        apachectl configtest >/dev/null 2>&1 || log "[ERROR] Apache config test failed. Fix configs and retry."
+      fi
+      # If nginx was also installed, remind about possible port 80 conflict
+      if [ "$INSTALL_NGINX" = "yes" ]; then
+        log "[HINT] If both nginx and apache are present, ensure Apache is on 8080 to avoid port 80 conflicts."
+      fi
+    fi
   fi
 }
 
@@ -2345,8 +2410,12 @@ summarize_services_ports() {
       if [ "${INSTALL_NGINX:-no}" = "yes" ]; then
         echo "Apache: http://$SERVER_HOST:8080/"
       else
-        echo "Apache: http://$SERVER_HOST/"
-        echo "Apache: https://$SERVER_HOST/"
+        if [ "${APACHE_MOVED_TO_8080:-no}" = "yes" ]; then
+          echo "Apache: http://$SERVER_HOST:8080/"
+        else
+          echo "Apache: http://$SERVER_HOST/"
+          echo "Apache: https://$SERVER_HOST/"
+        fi
       fi
     fi
   fi
