@@ -150,6 +150,16 @@ All C2 features are implemented to be idempotent where practical (drop-in config
       - `user@hotbox$ sudo ./hotbox.sh -opsec --auto-webserver=nginx`
       - `user@hotbox$ sudo ./hotbox.sh --auto -opsec`
 
+- --harden[=ssh|web|both] (short: -harden[=val])
+   - Apply hardening modules without running full setup. Default is `both`.
+   - ssh: disables password auth, limits root login, sets modern Kex/MAC/Ciphers, optional AllowUsers via `SSH_ALLOWED_USERS`.
+   - web: adds security headers and disables server tokens for detected web servers (nginx/apache). Requires nginx or apache to already be installed/configured on the system or by Hotbox in the same run.
+   - Standalone harden-only mode: when used by itself (no other automation flags), Hotbox backs up configs, applies requested hardening, and exits. Network checks are skipped.
+   - Examples:
+   - `user@hotbox$ sudo ./hotbox.sh --harden=ssh`
+   - `user@hotbox$ sudo ./hotbox.sh -harden=web`
+   - `user@hotbox$ sudo ./hotbox.sh --harden`
+
 - Useful environment overrides
    - `SUMMARY_HOST_OVERRIDE` to force summary host (e.g., on VPS/NAT):
       - `user@hotbox$ SUMMARY_HOST_OVERRIDE=203.0.113.10 sudo ./hotbox.sh --auto`
