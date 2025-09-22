@@ -122,6 +122,16 @@ Important behavior:
    - `-ac` skips C2 prompts only; global prompts still appear.
    - `-opsec` enables PatchMe/PurgeMe without prompting for their schedules when combined with other flags; defaults are applied.
 
+- --skip-globals (short: -sg)
+   - Apply only the module-specific configs implied by your flags (Web via `--auto-webserver`, C2 via `--auto-c2`, OpSec via `-opsec`).
+   - Skips all remaining global prompts and global configuration steps (firewall setup, Fail2ban, auditd, /tmp hardening, IP blocklists, and optional SSH hardening).
+   - Still prints the post-run summary if anything was applied so you can see what’s active.
+   - Combine with `--dry-run` or `--preflight-only` as needed.
+   - Examples:
+   - `user@hotbox$ sudo ./hotbox.sh --auto-webserver=nginx --skip-globals`
+   - `user@hotbox$ sudo ./hotbox.sh --auto-c2 --skip-globals`
+   - `user@hotbox$ sudo ./hotbox.sh -opsec --auto-webserver=nginx --skip-globals`
+
 Example startup notices (with tags):
 - `[DRY-RUN] [PREFLIGHT] Skipping Web module prompts (--auto-webserver=nginx). Using defaults for web setup.`
 - `[DRY-RUN] Skipping OpSec prompts (-opsec). Using default PatchMe/PurgeMe schedules.`
@@ -165,6 +175,7 @@ Example startup notices (with tags):
    - `user@hotbox$ sudo ./hotbox.sh -opsec`
       - `user@hotbox$ sudo ./hotbox.sh -opsec --auto-webserver=nginx`
       - `user@hotbox$ sudo ./hotbox.sh --auto -opsec`
+      - `user@hotbox$ sudo ./hotbox.sh -opsec --auto-webserver=nginx --skip-globals`
 
 - --harden[=ssh|web|both] (short: -harden[=val])
    - Apply hardening modules without running full setup. Default is `both`.
