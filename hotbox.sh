@@ -2561,6 +2561,9 @@ main() {
       C2_STAGER_HOSTING="no"; C2_STAGER_FILE=""
       C2_LD_PRELOAD_HIDE="no"; C2_TRAFFIC_SHAPING="no"; C2_SHAPE_RATE=""; C2_MULTI_LISTENER="no"; C2_LISTENER_PORTS=""
     fi
+    # Ensure base C2 values exist in --auto (-a) mode for preflight checks
+    C2_PORT=${C2_PORT:-4444}
+    C2_LOCALONLY=${C2_LOCALONLY:-"no"}
   fi
 
   echo "Welcome to Hotbox - Comprehensive Linux Server Hardening Script"
