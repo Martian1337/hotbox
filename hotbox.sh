@@ -1,9 +1,10 @@
 #!/bin/bash
+
+#!/bin/bash
 # Hotbox
 # Author: Martian1337
 # License: MIT
-# Usage: sudo ./hotbox.sh 
-
+# Usage: sudo ./hotbox.sh [flags]
 
 SSH_ALLOWED_IP="127.0.0.1"
 IPV6_ENABLED="yes"
@@ -167,7 +168,6 @@ Examples:
   user@hotbox$ sudo ./hotbox.sh -aw -nginx
   user@hotbox$ sudo ./hotbox.sh -aw -apache
   user@hotbox$ sudo ./hotbox.sh -aw -both
-  user@hotbox$ sudo ./hotbox.sh -ac
   user@hotbox$ sudo ./hotbox.sh -ac
   user@hotbox$ sudo ./hotbox.sh -opsec
   user@hotbox$ sudo ./hotbox.sh -opsec -aw -apache
