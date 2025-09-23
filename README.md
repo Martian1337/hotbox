@@ -211,6 +211,39 @@ Notes:
 </details>
 
 <details>
+<summary><strong>Changing the C2 port</strong> — click to expand</summary>
+
+## Change the C2 port
+
+You can set the C2 listener port either interactively or non-interactively.
+
+- Interactive
+   - Run the script and choose C2 or Both when prompted; enter your desired port at the C2 port prompt.
+   - Example:
+      - `sudo ./hotbox.sh` → choose C2 or Both → enter the port
+
+- Non-interactive (env override)
+   - C2-only automation:
+      - `sudo C2_PORT=5555 ./hotbox.sh -ac`
+   - Full auto (web + C2):
+      - `sudo C2_PORT=5555 ./hotbox.sh -a`
+   - Note: In auto mode the default port is 4444; setting `C2_PORT` overrides it.
+
+- Optional: restrict to localhost only
+   - Add `C2_LOCALONLY=yes` to keep the C2 listener accessible only from the host:
+      - `sudo C2_PORT=5555 C2_LOCALONLY=yes ./hotbox.sh -ac`
+
+- Preflight-only validation
+   - Check readiness without applying changes:
+      - `sudo C2_PORT=5555 ./hotbox.sh --preflight-only -ac`
+
+Tips:
+- Don’t pass `-sg` if you want firewall rules updated; the firewall is applied in the global steps.
+- If using reverse proxy or extra listeners, also set `C2_PROXY_PORT` or `C2_LISTENER_PORTS` as needed.
+
+</details>
+
+<details>
 <summary><strong>Quick reference: services & ports</strong> — click to expand</summary>
 
 ## Services and ports (after a successful run)
