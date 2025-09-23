@@ -1,4 +1,10 @@
 #!/bin/bash
+# Hotbox
+# Author: Martian1337
+# License: MIT
+# Usage: sudo ./hotbox.sh 
+
+
 SSH_ALLOWED_IP="127.0.0.1"
 IPV6_ENABLED="yes"
 FIREWALL_BACKEND="iptables"
