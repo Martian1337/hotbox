@@ -1,6 +1,4 @@
 #!/bin/bash
-
-#!/bin/bash
 # Hotbox
 # Author: Martian1337
 # License: MIT
