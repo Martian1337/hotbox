@@ -1,4 +1,4 @@
-# Hotbox - Comprehensive Linux Hardening Script
+# Hotbox - Linux Server Hardening Script
 
 ## Overview
 
