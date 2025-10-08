@@ -5,7 +5,7 @@
 **Hotbox** is a comprehensive Linux server hardening script designed to improve the security posture of any Linux system. Originally tailored for Command and Control (C2) servers, Hotbox offers modular, cross-platform hardening features that benefit all Linux servers from web servers to VPN gateways.
 
 <details>
-<summary><strong>Features</strong> — click to expand</summary>
+<summary><strong>Features</strong> - click to expand</summary>
 
 ## Features
 
@@ -44,7 +44,7 @@
 ### 6. **PatchMe and PurgeMe Scheduling (Optional)**
 - **PatchMe:** Automated system package updates and reboot on a customizable schedule.
 - **PurgeMe:** Automated log cleanup to truncate old logs on a customizable schedule.
-- Guided scheduling prompts: choose daily/weekly/monthly, day-of-week or day-of-month, hour and minute—no need to know cron syntax.
+- Guided scheduling prompts: choose daily/weekly/monthly, day-of-week or day-of-month, hour and minute-no need to know cron syntax.
 - Jobs are added directly to root's crontab; you can still edit the crontab later if desired.
 
 ### 7. **Fail2ban Setup**
@@ -111,7 +111,7 @@ All C2 features are implemented to be idempotent where practical (drop-in config
 </details>
 
 <details>
-<summary><strong>Automation flags (CI-friendly)</strong> — click to expand</summary>
+<summary><strong>Automation flags (CI-friendly)</strong> - click to expand</summary>
 
 ## Automation flags
 
@@ -194,7 +194,7 @@ Example startup notices (with tags):
 </details>
 
 <details>
-<summary><strong>Help and shortcuts</strong> — click to expand</summary>
+<summary><strong>Help and shortcuts</strong> - click to expand</summary>
 
 ## Getting help
 
@@ -211,7 +211,7 @@ Notes:
 </details>
 
 <details>
-<summary><strong>Changing the C2 port</strong> — click to expand</summary>
+<summary><strong>Changing the C2 port</strong> - click to expand</summary>
 
 ## Change the C2 port
 
@@ -244,7 +244,7 @@ Tips:
 </details>
 
 <details>
-<summary><strong>Quick reference: services & ports</strong> — click to expand</summary>
+<summary><strong>Quick reference: services & ports</strong> - click to expand</summary>
 
 ## Services and ports (after a successful run)
 
@@ -268,7 +268,7 @@ The script prints a post-run summary of detected listeners and configuration so 
 </details>
 
 <details>
-<summary><strong>Usage</strong> — click to expand</summary>
+<summary><strong>Usage</strong> - click to expand</summary>
 
 ## Usage
 
@@ -348,7 +348,7 @@ For production use, always review the script and run in dry-run mode first to pr
 </details>
 
 <details>
-<summary><strong>Concepts</strong> — Domain fronting, port knocking, DNAT, port randomization, LD_PRELOAD hiding, process obfuscation (click to expand)</summary>
+<summary><strong>Concepts</strong> - Domain fronting, port knocking, DNAT, port randomization, LD_PRELOAD hiding, process obfuscation (click to expand)</summary>
 
 ## Concepts
 
@@ -364,7 +364,7 @@ For production use, always review the script and run in dry-run mode first to pr
  - When not to use:
     - Your CDN/host forbids it or frequently breaks it; you need reliability.
     - You can’t provision matching DNS/TLS or prove ownership of the front.
-    - You expect it to bypass modern censors/filters—assume it won’t.
+    - You expect it to bypass modern censors/filters-assume it won’t.
 
 ### Port Knocking (open a port on demand)
 - What it is: A client sends a short, secret sequence of connection attempts to closed ports (e.g., 7000→8000→9000). A daemon watches for the sequence and temporarily opens a protected port (e.g., SSH or C2) via firewall rules.
@@ -376,7 +376,7 @@ For production use, always review the script and run in dry-run mode first to pr
     - Environments where adding a light obscurity layer is acceptable and documented.
  - When not to use:
     - High-availability scenarios where packet loss or NAT behavior may break the sequence.
-    - When you need cryptographic guarantees—prefer SPA or VPN with strong auth.
+    - When you need cryptographic guarantees-prefer SPA or VPN with strong auth.
 
 ### DNAT (Destination NAT / port forward)
 - What it is: A firewall/NAT rule that forwards traffic from one destination IP:port to another IP:port before local delivery (often in PREROUTING). Example: Forward public 443 to 127.0.0.1:8443 or to an internal host 10.0.0.5:8080.
@@ -387,7 +387,7 @@ For production use, always review the script and run in dry-run mode first to pr
     - Simple L3/L4 forwarding to expose an internal or containerized service with minimal overhead.
     - You don’t need TLS termination, header manipulation, or per-hostname routing.
  - When not to use:
-    - You need HTTPS termination, WAF, caching, or per-SNI routing—use a reverse proxy instead.
+    - You need HTTPS termination, WAF, caching, or per-SNI routing-use a reverse proxy instead.
     - Complex multi-tenant routing or zero-trust controls are required.
 
 ### Port Randomization (reduce noisy scans)
@@ -400,7 +400,7 @@ For production use, always review the script and run in dry-run mode first to pr
     - Lab/testing or ephemeral services where compatibility isn’t critical.
  - When not to use:
     - You rely on default client expectations (e.g., browsers on 443/80) or compliance mandates standard ports.
-    - Expecting secrecy to provide real security—pair with auth, TLS, and firewalling.
+    - Expecting secrecy to provide real security-pair with auth, TLS, and firewalling.
 
 ### LD_PRELOAD-based Hiding (advanced/risky)
 - What it is: Uses the dynamic loader’s LD_PRELOAD to inject a shared library that intercepts libc calls (e.g., readdir, fopen, getproc) to hide files, processes, ports, or network connections from userland tools.
@@ -433,7 +433,7 @@ For production use, always review the script and run in dry-run mode first to pr
 | DNAT (port forward) | No | None (L3/L4 only) | High (simple, minimal deps) | Low | Does not hide service fingerprints; upstream banners/handshakes exposed. Pair with firewall/Fail2ban. |
 | Reverse Proxy (Nginx) | Yes | Yes (SNI/Host, headers) | High if configured/tested | Medium | Can blend traffic on 443; logs/headers may leak metadata if not tuned; ensure strict TLS and minimal error pages. |
 | Port Knocking | N/A | N/A | Medium (sequence/NAT/packet loss can flake) | Low-Medium | Hides open port from casual scans; sequences can be observed; prefer SPA for stronger stealth. Document for responders. |
-| Port Randomization | N/A | N/A | High (nothing special to break) | Low | Only obscures; scanners/brute-forcers can still find it. Don’t rely on obscurity—use auth, TLS, firewall rules. |
+| Port Randomization | N/A | N/A | High (nothing special to break) | Low | Only obscures; scanners/brute-forcers can still find it. Don’t rely on obscurity-use auth, TLS, firewall rules. |
 | LD_PRELOAD Hiding | N/A | N/A | Low-Medium (fragile, can brick if misused) | Medium-High | High OPSEC risk if detected; loader tampering is noisy to defenders; ensure robust rollback/OOB access. |
 | Process Name Obfuscation | N/A | N/A | High (cosmetic only) | Low | Minimal OPSEC value against real monitoring; avoid name collisions; still use proper auth/TLS/firewalls. |
 
@@ -441,7 +441,7 @@ For production use, always review the script and run in dry-run mode first to pr
 </details>
 
 <details>
-<summary><strong>Security Notes</strong> — click to expand</summary>
+<summary><strong>Security Notes</strong> - click to expand</summary>
 
 ## Security Notes
 
