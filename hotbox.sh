@@ -1808,7 +1808,7 @@ apply_ip_blocklists() {
         echo "[DRY-RUN] Would download and add Spamhaus DROP list IPs."
       else
         local spamhaus_tmp="/tmp/spamhaus_drop.txt"
-        curl -sL https://www.spamhaus.org/drop/drop.lasso -o "$spamhaus_tmp"
+        curl -fsSL https://www.spamhaus.org/drop/drop.txt -o "$spamhaus_tmp"
 
         # Validate file has IP addresses
         if ! grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' "$spamhaus_tmp"; then
@@ -1839,7 +1839,7 @@ apply_ip_blocklists() {
         echo "[DRY-RUN] Would download and add Emerging Threats IP blocklist IPs."
       else
         local et_tmp="/tmp/et_blocks.txt"
-        curl -sL https://rules.emergingthreats.net/fwrules/emerging-Block-IPs.txt -o "$et_tmp"
+        curl -fsSL https://rules.emergingthreats.net/fwrules/emerging-Block-IPs.txt -o "$et_tmp"
 
         if ! grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' "$et_tmp"; then
           log "[ERROR] Emerging Threats blocklist download failed or invalid content."
@@ -2090,11 +2090,34 @@ setup_stager_hosting() {
 # --- C2 Feature Implementations ---
 
 # 1. Port randomization
+# Uses shuf (unbiased, supports ranges > 32767) and retries on in-use ports
+# so randomization doesn't pick a port already bound by another service.
 randomize_c2_port() {
-  if [ "$C2_RANDOMIZE_PORT" = "yes" ]; then
-    C2_PORT=$((RANDOM % (C2_PORT_MAX - C2_PORT_MIN + 1) + C2_PORT_MIN))
-    log "C2 port randomized to $C2_PORT"
+  if [ "$C2_RANDOMIZE_PORT" != "yes" ]; then
+    return
   fi
+  local min=${C2_PORT_MIN:-1024}
+  local max=${C2_PORT_MAX:-65535}
+  if [ "$min" -gt "$max" ]; then
+    error "C2 port randomization range invalid: min ($min) > max ($max)."
+  fi
+  if ! command -v shuf >/dev/null 2>&1; then
+    # Fallback: \$RANDOM is biased and capped at 32767, but better than failing.
+    log "[WARN] shuf not found; falling back to \$RANDOM (biased) for port randomization."
+    C2_PORT=$((RANDOM % (max - min + 1) + min))
+    log "C2 port randomized to $C2_PORT"
+    return
+  fi
+  local attempt=0
+  while [ "$attempt" -lt 50 ]; do
+    C2_PORT=$(shuf -i "${min}-${max}" -n 1)
+    if ! is_port_in_use "$C2_PORT"; then
+      log "C2 port randomized to $C2_PORT"
+      return
+    fi
+    attempt=$((attempt+1))
+  done
+  error "Unable to find a free random C2 port in range $min-$max after 50 attempts."
 }
 
 # 2. Port knocking (simple knockd integration)
@@ -2133,18 +2156,22 @@ obfuscate_c2_process() {
   fi
 }
 
-# 4. Egress filtering (block all outbound except allowed)
+# 4. Egress filtering (block all outbound except established + DNS + loopback)
 setup_egress_filtering() {
   if [ "$C2_EGRESS_FILTER" = "yes" ]; then
     if [ "$FIREWALL_BACKEND" = "iptables" ]; then
       run_cmd iptables -P OUTPUT DROP
+      run_cmd iptables -A OUTPUT -o lo -j ACCEPT
       run_cmd iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-      run_cmd iptables -A OUTPUT -d 8.8.8.8 -j ACCEPT # Example: allow DNS
-      log "Egress filtering enabled (all outbound blocked except established and DNS)"
+      # Allow DNS to any resolver (UDP/53 + TCP/53 for large responses)
+      run_cmd iptables -A OUTPUT -p udp --dport 53 -j ACCEPT
+      run_cmd iptables -A OUTPUT -p tcp --dport 53 -j ACCEPT
+      log "Egress filtering enabled (outbound: established + loopback + DNS only)."
     elif [ "$FIREWALL_BACKEND" = "ufw" ]; then
       run_cmd ufw default deny outgoing
-      run_cmd ufw allow out to 8.8.8.8
-      log "Egress filtering enabled (all outbound blocked except DNS)"
+      run_cmd ufw allow out 53/udp
+      run_cmd ufw allow out 53/tcp
+      log "Egress filtering enabled (outbound: DNS only)."
     fi
   fi
 }
@@ -2166,34 +2193,53 @@ setup_log_suppression() {
 }
 
 # 6. Persistence (systemd or cron)
+# The persistence unit re-invokes this script with --c2-persist; that flag is
+# handled at the very top of main() and runs /etc/hotbox/c2-persist.sh if present.
 setup_c2_persistence() {
-  if [ "$C2_PERSISTENCE" = "yes" ]; then
-    if [ "$C2_PERSIST_METHOD" = "systemd" ]; then
-      local svc="c2-persist.service"
+  if [ "$C2_PERSISTENCE" != "yes" ]; then
+    return
+  fi
+  # Resolve script path to an absolute path so systemd/cron can find it on boot
+  # (relative $0 like ./hotbox.sh would fail when launched from a different cwd).
+  local self
+  self=$(readlink -f "$0" 2>/dev/null || echo "$0")
+
+  if [ "$C2_PERSIST_METHOD" = "systemd" ]; then
+    local svc="c2-persist.service"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[DRY-RUN] Would write /etc/systemd/system/$svc invoking $self --c2-persist"
+    else
       cat > "/etc/systemd/system/$svc" <<EOF
 [Unit]
 Description=C2 Persistence Service
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/bin/bash $0 --c2-persist
-Restart=always
+ExecStart=/bin/bash $self --c2-persist
+Restart=on-failure
+RestartSec=5
 User=${C2_USER:-root}
 
 [Install]
 WantedBy=multi-user.target
 EOF
-  safe_systemctl daemon-reload
-  safe_systemctl enable "$svc"
-      log "C2 persistence enabled via systemd."
-    else
-      # Ensure idempotency: remove any existing --c2-persist @reboot line before adding
-      if crontab -l 2>/dev/null | grep -q -- "--c2-persist"; then
-        crontab -l 2>/dev/null | grep -v -- "--c2-persist" | crontab - || true
-      fi
-      (crontab -l 2>/dev/null; echo "@reboot /bin/bash $0 --c2-persist") | crontab -
-      log "C2 persistence enabled via cron @reboot."
+      safe_systemctl daemon-reload
+      safe_systemctl enable "$svc"
     fi
+    log "C2 persistence enabled via systemd (unit: $svc)."
+  else
+    # Ensure idempotency: remove any existing --c2-persist @reboot line before adding
+    if crontab -l 2>/dev/null | grep -q -- "--c2-persist"; then
+      crontab -l 2>/dev/null | grep -v -- "--c2-persist" | crontab - || true
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[DRY-RUN] Would add cron entry: @reboot /bin/bash $self --c2-persist"
+    else
+      (crontab -l 2>/dev/null; echo "@reboot /bin/bash $self --c2-persist") | crontab -
+    fi
+    log "C2 persistence enabled via cron @reboot."
   fi
 }
 
@@ -2436,7 +2482,113 @@ summarize_services_ports() {
   fi
 }
 
+# Interactive prompts for all C2 settings. Called for both "c2" and "both" modes
+# so the two paths can't drift out of sync.
+prompt_c2_settings() {
+  C2_PORT=$(prompt_port "Enter the port number for your C2 server or service" "$C2_PORT")
+  C2_LOCALONLY=$(prompt_yesno "Restrict C2 port $C2_PORT to localhost only? (yes/no)" "$C2_LOCALONLY")
+  C2_RANDOMIZE_PORT=$(prompt_yesno "Enable port randomization for C2? (yes/no)" "no")
+  if [ "$C2_RANDOMIZE_PORT" = "yes" ]; then
+    C2_PORT_MIN=$(prompt_port "Enter minimum port for randomization" "1024")
+    C2_PORT_MAX=$(prompt_port "Enter maximum port for randomization" "65535")
+  fi
+  C2_PORTKNOCKING=$(prompt_yesno "Enable port knocking for C2 access? (yes/no)" "no")
+  if [ "$C2_PORTKNOCKING" = "yes" ]; then
+    C2_KNOCK_SEQUENCE=""
+    read -rp "Enter port knocking sequence (comma-separated, e.g. 1234,2345,3456): " C2_KNOCK_SEQUENCE
+  fi
+  C2_OBFUSCATE_PROCESS=$(prompt_yesno "Enable process name obfuscation for C2? (yes/no)" "no")
+  if [ "$C2_OBFUSCATE_PROCESS" = "yes" ]; then
+    read -rp "Enter fake process name to use: " C2_FAKE_PROCNAME
+  fi
+  C2_EGRESS_FILTER=$(prompt_yesno "Enable egress (outbound) firewall filtering? (yes/no)" "no")
+  C2_SUPPRESS_LOGS=$(prompt_yesno "Suppress logs for C2 port/process? (yes/no)" "no")
+  C2_PERSISTENCE=$(prompt_yesno "Enable persistence for C2 (systemd/cron)? (yes/no)" "no")
+  if [ "$C2_PERSISTENCE" = "yes" ]; then
+    C2_PERSIST_METHOD=""
+    while true; do
+      read -rp "Persistence method (systemd/cron) [systemd]: " C2_PERSIST_METHOD
+      C2_PERSIST_METHOD=${C2_PERSIST_METHOD:-systemd}
+      case "$C2_PERSIST_METHOD" in
+        systemd|cron) break ;;
+        *) echo "Choose 'systemd' or 'cron'." ;;
+      esac
+    done
+  fi
+  C2_DEDICATED_USER=$(prompt_yesno "Run C2 service as a dedicated user? (yes/no)" "no")
+  if [ "$C2_DEDICATED_USER" = "yes" ]; then
+    read -rp "Enter username for C2 service: " C2_USER
+  fi
+  C2_TLS=$(prompt_yesno "Enable TLS/SSL for C2 communications? (yes/no)" "no")
+  if [ "$C2_TLS" = "yes" ]; then
+    read -rp "Enter path to C2 TLS certificate (or leave blank to auto-generate): " C2_TLS_CERT
+    read -rp "Enter path to C2 TLS key (or leave blank to auto-generate): " C2_TLS_KEY
+  fi
+  C2_REVERSE_PROXY=$(prompt_yesno "Enable reverse proxy for C2? (yes/no)" "no")
+  if [ "$C2_REVERSE_PROXY" = "yes" ]; then
+    read -rp "Enter reverse proxy listen port: " C2_PROXY_PORT
+    read -rp "Enter backend (C2) port to proxy to: " C2_PROXY_BACKEND_PORT
+  fi
+  C2_HEALTHCHECK=$(prompt_yesno "Expose health check endpoint for C2? (yes/no)" "no")
+  if [ "$C2_HEALTHCHECK" = "yes" ]; then
+    read -rp "Enter health check endpoint path (e.g. /healthz): " C2_HEALTHCHECK_PATH
+  fi
+  C2_DYNAMIC_PORTFWD=$(prompt_yesno "Enable dynamic port forwarding for C2? (yes/no)" "no")
+  if [ "$C2_DYNAMIC_PORTFWD" = "yes" ]; then
+    read -rp "Enter allowed source IP for port forwarding: " C2_PORTFWD_SRC
+    read -rp "Enter destination [IP:port] for forwarding (e.g., 10.0.0.5:8080): " C2_PORTFWD_DEST
+  fi
+  C2_ACME_CERT=$(prompt_yesno "Obtain a real TLS cert via ACME (Let's Encrypt)? (yes/no)" "no")
+  if [ "$C2_ACME_CERT" = "yes" ]; then
+    read -rp "Enter ACME domain (FQDN) for cert issuance: " C2_ACME_DOMAIN
+  fi
+  C2_DOMAIN_FRONTING=$(prompt_yesno "Enable domain fronting on 443 via Nginx? (yes/no)" "no")
+  if [ "$C2_DOMAIN_FRONTING" = "yes" ]; then
+    read -rp "Enter fronting domain (SNI/Host): " C2_FRONT_DOMAIN
+    read -rp "Enter path to TLS certificate (fullchain): " C2_TLS_CERT
+    read -rp "Enter path to TLS private key: " C2_TLS_KEY
+  fi
+  C2_PROXY_RELAY=$(prompt_yesno "Enable simple proxy relay (socat TCP relay)? (yes/no)" "no")
+  if [ "$C2_PROXY_RELAY" = "yes" ]; then
+    C2_PROXY_PORT=$(prompt_port "Enter proxy relay listen port" "8081")
+  fi
+  C2_REMOTE_LOGGING=$(prompt_yesno "Forward syslog to remote host? (yes/no)" "no")
+  if [ "$C2_REMOTE_LOGGING" = "yes" ]; then
+    read -rp "Enter remote syslog host: " C2_LOG_REMOTE_HOST
+    C2_LOG_REMOTE_PORT=$(prompt_port "Enter remote syslog port" "514")
+  fi
+  C2_STAGER_HOSTING=$(prompt_yesno "Host a stager file under /var/www/html/stagers? (yes/no)" "no")
+  if [ "$C2_STAGER_HOSTING" = "yes" ]; then
+    read -rp "Enter local path to stager file to host: " C2_STAGER_FILE
+  fi
+  C2_LD_PRELOAD_HIDE=$(prompt_yesno "Enable LD_PRELOAD-based process hiding (risky)? (yes/no)" "no")
+  if [ "$C2_LD_PRELOAD_HIDE" = "yes" ]; then
+    read -rp "Enter process substring to hide (default: c2): " C2_FAKE_PROCNAME
+    C2_FAKE_PROCNAME=${C2_FAKE_PROCNAME:-c2}
+  fi
+  C2_TRAFFIC_SHAPING=$(prompt_yesno "Apply network traffic shaping to throttle egress? (yes/no)" "no")
+  if [ "$C2_TRAFFIC_SHAPING" = "yes" ]; then
+    read -rp "Enter shaping rate (e.g., 100kbit, 1mbit): " C2_SHAPE_RATE
+  fi
+  C2_MULTI_LISTENER=$(prompt_yesno "Start additional TCP listeners relaying to C2? (yes/no)" "no")
+  if [ "$C2_MULTI_LISTENER" = "yes" ]; then
+    read -rp "Enter space-separated list of listener ports: " C2_LISTENER_PORTS
+  fi
+}
+
 main() {
+  # --c2-persist is the entry point for the systemd/cron persistence units.
+  # It runs the user-provided hook at /etc/hotbox/c2-persist.sh (if any) and exits,
+  # so the unit doesn't crash with "Unknown argument" on every boot.
+  if [[ "${1:-}" == "--c2-persist" ]]; then
+    local hook="/etc/hotbox/c2-persist.sh"
+    if [ -x "$hook" ]; then
+      exec "$hook"
+    fi
+    echo "[c2-persist] No executable hook at $hook; nothing to do." >&2
+    exit 0
+  fi
+
   # Parse args (support multiple flags) BEFORE heavy checks so help works without root
   local AUTO_ALL=0 AUTO_WEBSERVER="" AUTO_C2=0 AUTO_OPSEC=0 OPSEC_ONLY=0
   local HARDEN_REQUESTED=0 HARDEN_TARGET="both" HARDEN_ONLY=0
@@ -2651,100 +2803,7 @@ main() {
 
   # --- Mode-based prompts ---
   if [[ "$SERVER_MODE" == "c2" && "$SKIP_PROMPTS" -eq 0 && "$SKIP_C2_PROMPTS" -eq 0 ]]; then
-    # C2-only prompts
-    C2_PORT=$(prompt_port "Enter the port number for your C2 server or service" "$C2_PORT")
-    C2_LOCALONLY=$(prompt_yesno "Restrict C2 port $C2_PORT to localhost only? (yes/no)" "$C2_LOCALONLY")
-
-    # --- C2-specific features and prompts ---
-    C2_RANDOMIZE_PORT=$(prompt_yesno "Enable port randomization for C2? (yes/no)" "no")
-    if [ "$C2_RANDOMIZE_PORT" = "yes" ]; then
-      C2_PORT_MIN=$(prompt_port "Enter minimum port for randomization" "1024")
-      C2_PORT_MAX=$(prompt_port "Enter maximum port for randomization" "65535")
-    fi
-    C2_PORTKNOCKING=$(prompt_yesno "Enable port knocking for C2 access? (yes/no)" "no")
-    if [ "$C2_PORTKNOCKING" = "yes" ]; then
-      C2_KNOCK_SEQUENCE=""
-      read -rp "Enter port knocking sequence (comma-separated, e.g. 1234,2345,3456): " C2_KNOCK_SEQUENCE
-    fi
-    C2_OBFUSCATE_PROCESS=$(prompt_yesno "Enable process name obfuscation for C2? (yes/no)" "no")
-    if [ "$C2_OBFUSCATE_PROCESS" = "yes" ]; then
-      read -rp "Enter fake process name to use: " C2_FAKE_PROCNAME
-    fi
-    C2_EGRESS_FILTER=$(prompt_yesno "Enable egress (outbound) firewall filtering? (yes/no)" "no")
-    C2_SUPPRESS_LOGS=$(prompt_yesno "Suppress logs for C2 port/process? (yes/no)" "no")
-    C2_PERSISTENCE=$(prompt_yesno "Enable persistence for C2 (systemd/cron)? (yes/no)" "no")
-    if [ "$C2_PERSISTENCE" = "yes" ]; then
-      C2_PERSIST_METHOD=""
-      while true; do
-        read -rp "Persistence method (systemd/cron) [systemd]: " C2_PERSIST_METHOD
-        C2_PERSIST_METHOD=${C2_PERSIST_METHOD:-systemd}
-        case "$C2_PERSIST_METHOD" in
-          systemd|cron) break ;;
-          *) echo "Choose 'systemd' or 'cron'." ;;
-        esac
-      done
-    fi
-    C2_DEDICATED_USER=$(prompt_yesno "Run C2 service as a dedicated user? (yes/no)" "no")
-    if [ "$C2_DEDICATED_USER" = "yes" ]; then
-      read -rp "Enter username for C2 service: " C2_USER
-    fi
-    C2_TLS=$(prompt_yesno "Enable TLS/SSL for C2 communications? (yes/no)" "no")
-    if [ "$C2_TLS" = "yes" ]; then
-      read -rp "Enter path to C2 TLS certificate (or leave blank to auto-generate): " C2_TLS_CERT
-      read -rp "Enter path to C2 TLS key (or leave blank to auto-generate): " C2_TLS_KEY
-    fi
-    C2_REVERSE_PROXY=$(prompt_yesno "Enable reverse proxy for C2? (yes/no)" "no")
-    if [ "$C2_REVERSE_PROXY" = "yes" ]; then
-      read -rp "Enter reverse proxy listen port: " C2_PROXY_PORT
-      read -rp "Enter backend (C2) port to proxy to: " C2_PROXY_BACKEND_PORT
-    fi
-    C2_HEALTHCHECK=$(prompt_yesno "Expose health check endpoint for C2? (yes/no)" "no")
-    if [ "$C2_HEALTHCHECK" = "yes" ]; then
-      read -rp "Enter health check endpoint path (e.g. /healthz): " C2_HEALTHCHECK_PATH
-    fi
-    C2_DYNAMIC_PORTFWD=$(prompt_yesno "Enable dynamic port forwarding for C2? (yes/no)" "no")
-    if [ "$C2_DYNAMIC_PORTFWD" = "yes" ]; then
-      read -rp "Enter allowed source IP for port forwarding: " C2_PORTFWD_SRC
-      read -rp "Enter destination [IP:port] for forwarding (e.g., 10.0.0.5:8080): " C2_PORTFWD_DEST
-    fi
-    # Advanced C2 options
-    C2_ACME_CERT=$(prompt_yesno "Obtain a real TLS cert via ACME (Let's Encrypt)? (yes/no)" "no")
-    if [ "$C2_ACME_CERT" = "yes" ]; then
-      read -rp "Enter ACME domain (FQDN) for cert issuance: " C2_ACME_DOMAIN
-    fi
-    C2_DOMAIN_FRONTING=$(prompt_yesno "Enable domain fronting on 443 via Nginx? (yes/no)" "no")
-    if [ "$C2_DOMAIN_FRONTING" = "yes" ]; then
-      read -rp "Enter fronting domain (SNI/Host): " C2_FRONT_DOMAIN
-      read -rp "Enter path to TLS certificate (fullchain): " C2_TLS_CERT
-      read -rp "Enter path to TLS private key: " C2_TLS_KEY
-    fi
-    C2_PROXY_RELAY=$(prompt_yesno "Enable simple proxy relay (socat TCP relay)? (yes/no)" "no")
-    if [ "$C2_PROXY_RELAY" = "yes" ]; then
-      C2_PROXY_PORT=$(prompt_port "Enter proxy relay listen port" "8081")
-    fi
-    C2_REMOTE_LOGGING=$(prompt_yesno "Forward syslog to remote host? (yes/no)" "no")
-    if [ "$C2_REMOTE_LOGGING" = "yes" ]; then
-      read -rp "Enter remote syslog host: " C2_LOG_REMOTE_HOST
-      C2_LOG_REMOTE_PORT=$(prompt_port "Enter remote syslog port" "514")
-    fi
-    C2_STAGER_HOSTING=$(prompt_yesno "Host a stager file under /var/www/html/stagers? (yes/no)" "no")
-    if [ "$C2_STAGER_HOSTING" = "yes" ]; then
-      read -rp "Enter local path to stager file to host: " C2_STAGER_FILE
-    fi
-    C2_LD_PRELOAD_HIDE=$(prompt_yesno "Enable LD_PRELOAD-based process hiding (risky)? (yes/no)" "no")
-    if [ "$C2_LD_PRELOAD_HIDE" = "yes" ]; then
-      read -rp "Enter process substring to hide (default: c2): " C2_FAKE_PROCNAME
-      C2_FAKE_PROCNAME=${C2_FAKE_PROCNAME:-c2}
-    fi
-    C2_TRAFFIC_SHAPING=$(prompt_yesno "Apply network traffic shaping to throttle egress? (yes/no)" "no")
-    if [ "$C2_TRAFFIC_SHAPING" = "yes" ]; then
-      read -rp "Enter shaping rate (e.g., 100kbit, 1mbit): " C2_SHAPE_RATE
-    fi
-    C2_MULTI_LISTENER=$(prompt_yesno "Start additional TCP listeners relaying to C2? (yes/no)" "no")
-    if [ "$C2_MULTI_LISTENER" = "yes" ]; then
-      read -rp "Enter space-separated list of listener ports: " C2_LISTENER_PORTS
-    fi
-    # --- End C2-specific prompts ---
+    prompt_c2_settings
   elif [[ "$SERVER_MODE" == "web" && "$SKIP_PROMPTS" -eq 0 && "$SKIP_WEB_PROMPTS" -eq 0 ]]; then
     # Web-only prompts
     WEB_SERVER_CHOICE=$(prompt_webserver_choice "Would you like to install a web server? (none/nginx/apache/both)" "none")
@@ -2758,98 +2817,8 @@ main() {
     esac
   elif [[ "$SERVER_MODE" == "both" && "$SKIP_PROMPTS" -eq 0 ]]; then
     # Both: ask both sets, but only once for shared prompts
-  # C2 prompts (conditionally skipped by SKIP_C2_PROMPTS)
-  if [ "$SKIP_C2_PROMPTS" -eq 0 ]; then
-    C2_PORT=$(prompt_port "Enter the port number for your C2 server or service" "$C2_PORT")
-    C2_LOCALONLY=$(prompt_yesno "Restrict C2 port $C2_PORT to localhost only? (yes/no)" "$C2_LOCALONLY")
-    C2_RANDOMIZE_PORT=$(prompt_yesno "Enable port randomization for C2? (yes/no)" "no")
-    if [ "$C2_RANDOMIZE_PORT" = "yes" ]; then
-      C2_PORT_MIN=$(prompt_port "Enter minimum port for randomization" "1024")
-      C2_PORT_MAX=$(prompt_port "Enter maximum port for randomization" "65535")
-    fi
-    C2_PORTKNOCKING=$(prompt_yesno "Enable port knocking for C2 access? (yes/no)" "no")
-    if [ "$C2_PORTKNOCKING" = "yes" ]; then
-      C2_KNOCK_SEQUENCE=""
-      read -rp "Enter port knocking sequence (comma-separated, e.g. 1234,2345,3456): " C2_KNOCK_SEQUENCE
-    fi
-    C2_OBFUSCATE_PROCESS=$(prompt_yesno "Enable process name obfuscation for C2? (yes/no)" "no")
-    if [ "$C2_OBFUSCATE_PROCESS" = "yes" ]; then
-      read -rp "Enter fake process name to use: " C2_FAKE_PROCNAME
-    fi
-    C2_EGRESS_FILTER=$(prompt_yesno "Enable egress (outbound) firewall filtering? (yes/no)" "no")
-    C2_SUPPRESS_LOGS=$(prompt_yesno "Suppress logs for C2 port/process? (yes/no)" "no")
-    C2_PERSISTENCE=$(prompt_yesno "Enable persistence for C2 (systemd/cron)? (yes/no)" "no")
-    if [ "$C2_PERSISTENCE" = "yes" ]; then
-      C2_PERSIST_METHOD=""
-      while true; do
-        read -rp "Persistence method (systemd/cron) [systemd]: " C2_PERSIST_METHOD
-        C2_PERSIST_METHOD=${C2_PERSIST_METHOD:-systemd}
-        case "$C2_PERSIST_METHOD" in
-          systemd|cron) break ;;
-          *) echo "Choose 'systemd' or 'cron'." ;;
-        esac
-      done
-    fi
-    C2_DEDICATED_USER=$(prompt_yesno "Run C2 service as a dedicated user? (yes/no)" "no")
-    if [ "$C2_DEDICATED_USER" = "yes" ]; then
-      read -rp "Enter username for C2 service: " C2_USER
-    fi
-    C2_TLS=$(prompt_yesno "Enable TLS/SSL for C2 communications? (yes/no)" "no")
-    if [ "$C2_TLS" = "yes" ]; then
-      read -rp "Enter path to C2 TLS certificate (or leave blank to auto-generate): " C2_TLS_CERT
-      read -rp "Enter path to C2 TLS key (or leave blank to auto-generate): " C2_TLS_KEY
-    fi
-    C2_REVERSE_PROXY=$(prompt_yesno "Enable reverse proxy for C2? (yes/no)" "no")
-    if [ "$C2_REVERSE_PROXY" = "yes" ]; then
-      read -rp "Enter reverse proxy listen port: " C2_PROXY_PORT
-      read -rp "Enter backend (C2) port to proxy to: " C2_PROXY_BACKEND_PORT
-    fi
-    C2_HEALTHCHECK=$(prompt_yesno "Expose health check endpoint for C2? (yes/no)" "no")
-    if [ "$C2_HEALTHCHECK" = "yes" ]; then
-      read -rp "Enter health check endpoint path (e.g. /healthz): " C2_HEALTHCHECK_PATH
-    fi
-    C2_DYNAMIC_PORTFWD=$(prompt_yesno "Enable dynamic port forwarding for C2? (yes/no)" "no")
-    if [ "$C2_DYNAMIC_PORTFWD" = "yes" ]; then
-      read -rp "Enter allowed source IP for port forwarding: " C2_PORTFWD_SRC
-      read -rp "Enter destination [IP:port] for forwarding (e.g., 10.0.0.5:8080): " C2_PORTFWD_DEST
-    fi
-    # Advanced C2 options
-    C2_ACME_CERT=$(prompt_yesno "Obtain a real TLS cert via ACME (Let's Encrypt)? (yes/no)" "no")
-    if [ "$C2_ACME_CERT" = "yes" ]; then
-      read -rp "Enter ACME domain (FQDN) for cert issuance: " C2_ACME_DOMAIN
-    fi
-    C2_DOMAIN_FRONTING=$(prompt_yesno "Enable domain fronting on 443 via Nginx? (yes/no)" "no")
-    if [ "$C2_DOMAIN_FRONTING" = "yes" ]; then
-      read -rp "Enter fronting domain (SNI/Host): " C2_FRONT_DOMAIN
-      read -rp "Enter path to TLS certificate (fullchain): " C2_TLS_CERT
-      read -rp "Enter path to TLS private key: " C2_TLS_KEY
-    fi
-    C2_PROXY_RELAY=$(prompt_yesno "Enable simple proxy relay (socat TCP relay)? (yes/no)" "no")
-    if [ "$C2_PROXY_RELAY" = "yes" ]; then
-      C2_PROXY_PORT=$(prompt_port "Enter proxy relay listen port" "8081")
-    fi
-    C2_REMOTE_LOGGING=$(prompt_yesno "Forward syslog to remote host? (yes/no)" "no")
-    if [ "$C2_REMOTE_LOGGING" = "yes" ]; then
-      read -rp "Enter remote syslog host: " C2_LOG_REMOTE_HOST
-      C2_LOG_REMOTE_PORT=$(prompt_port "Enter remote syslog port" "514")
-    fi
-    C2_STAGER_HOSTING=$(prompt_yesno "Host a stager file under /var/www/html/stagers? (yes/no)" "no")
-    if [ "$C2_STAGER_HOSTING" = "yes" ]; then
-      read -rp "Enter local path to stager file to host: " C2_STAGER_FILE
-    fi
-    C2_LD_PRELOAD_HIDE=$(prompt_yesno "Enable LD_PRELOAD-based process hiding (risky)? (yes/no)" "no")
-    if [ "$C2_LD_PRELOAD_HIDE" = "yes" ]; then
-      read -rp "Enter process substring to hide (default: c2): " C2_FAKE_PROCNAME
-      C2_FAKE_PROCNAME=${C2_FAKE_PROCNAME:-c2}
-    fi
-    C2_TRAFFIC_SHAPING=$(prompt_yesno "Apply network traffic shaping to throttle egress? (yes/no)" "no")
-    if [ "$C2_TRAFFIC_SHAPING" = "yes" ]; then
-      read -rp "Enter shaping rate (e.g., 100kbit, 1mbit): " C2_SHAPE_RATE
-    fi
-    C2_MULTI_LISTENER=$(prompt_yesno "Start additional TCP listeners relaying to C2? (yes/no)" "no")
-    if [ "$C2_MULTI_LISTENER" = "yes" ]; then
-      read -rp "Enter space-separated list of listener ports: " C2_LISTENER_PORTS
-    fi
+    if [ "$SKIP_C2_PROMPTS" -eq 0 ]; then
+      prompt_c2_settings
     fi
     # Web prompts (conditionally skipped by SKIP_WEB_PROMPTS)
     if [ "$SKIP_WEB_PROMPTS" -eq 0 ]; then
@@ -2971,11 +2940,14 @@ main() {
 
 
   # --- C2 Feature Execution ---
+  # Note: setup_egress_filtering is deliberately deferred until after
+  # setup_firewall (below), because setup_firewall_iptables flushes the
+  # OUTPUT chain and resets the policy to ACCEPT, which would otherwise
+  # silently undo the egress rules.
   if [[ "$SERVER_MODE" == "c2" || "$SERVER_MODE" == "both" ]]; then
     randomize_c2_port
     setup_port_knocking
     obfuscate_c2_process
-    setup_egress_filtering
     setup_log_suppression
     setup_c2_persistence
     setup_c2_user
@@ -3011,6 +2983,11 @@ main() {
   # Main global steps (skip when -sg)
   if [ "$SKIP_GLOBALS" -eq 0 ]; then
     setup_firewall
+    # Apply egress filtering AFTER setup_firewall, since setup_firewall_iptables
+    # flushes the OUTPUT chain and resets policy to ACCEPT.
+    if [[ "$SERVER_MODE" == "c2" || "$SERVER_MODE" == "both" ]]; then
+      setup_egress_filtering
+    fi
     setup_fail2ban
     # Apply SSH hardening in common phase if requested and not in harden-only path
     if [ "$HARDEN_REQUESTED" -eq 1 ] && { [ "$HARDEN_TARGET" = "ssh" ] || [ "$HARDEN_TARGET" = "both" ]; }; then
@@ -3020,7 +2997,7 @@ main() {
     harden_tmp
     apply_ip_blocklists
   else
-  log "Skipping global configuration steps (-sg)."
+    log "Skipping global configuration steps (-sg)."
   fi
 
   # Apply PatchMe/PurgeMe once if either is enabled (covers both -opsec combined runs and interactive prompts)
