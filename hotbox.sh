@@ -849,6 +849,13 @@ if [ -d "$BACKUP_DIR" ]; then
       user.rules*) cp -a "$f" /etc/ufw/user.rules || true ;;
       server.crt*) cp -a "$f" /etc/ssl/apache/server.crt || cp -a "$f" /etc/ssl/nginx/server.crt || true ;;
       server.key*) cp -a "$f" /etc/ssl/apache/server.key || cp -a "$f" /etc/ssl/nginx/server.key || true ;;
+      cron.d)
+        # The whole /etc/cron.d directory was backed up; restore its contents.
+        if [ -d "$f" ]; then
+          mkdir -p /etc/cron.d
+          cp -a "$f"/. /etc/cron.d/ || true
+        fi
+        ;;
       *) ;;
     esac
   done
@@ -870,7 +877,19 @@ if crontab -l 2>/dev/null | grep -q -- "--c2-persist"; then
   crontab -l 2>/dev/null | grep -v -- "--c2-persist" | crontab - || true
 fi
 
-# Restore firewall (iptables or ufw)
+# Restore firewall (iptables or ufw).
+# First, defensively reset OUTPUT policy and chain. If Hotbox enabled egress
+# filtering (OUTPUT=DROP) and there's no rules.v4 backup to restore (e.g. a
+# fresh box where iptables was never persisted), leaving OUTPUT=DROP would
+# render the system unusable.
+if command -v iptables &>/dev/null; then
+  iptables -P OUTPUT ACCEPT 2>/dev/null || true
+  iptables -F OUTPUT 2>/dev/null || true
+fi
+if command -v ip6tables &>/dev/null; then
+  ip6tables -P OUTPUT ACCEPT 2>/dev/null || true
+  ip6tables -F OUTPUT 2>/dev/null || true
+fi
 if command -v ufw &>/dev/null; then
   ufw disable || true
   [ -f "$BACKUP_DIR"/ufw.conf* ] && cp -a "$BACKUP_DIR"/ufw.conf* /etc/ufw/ufw.conf || true
@@ -1906,10 +1925,10 @@ setup_patchme_purgeme() {
     log "PurgeMe cron job not enabled."
   fi
 
-  # Ensure idempotency for c2-persist in case it was previously added in crontab
-  if command -v crontab >/dev/null 2>&1 && crontab -l 2>/dev/null | grep -q -- "--c2-persist"; then
-    new_cron=$(printf "%s\n" "$new_cron" | grep -v -- "--c2-persist" || true)
-  fi
+  # NOTE: do NOT strip --c2-persist lines here. setup_patchme_purgeme owns
+  # only its own PatchMe/PurgeMe entries; touching the c2-persist @reboot
+  # entry written by setup_c2_persistence would silently destroy persistence
+  # in a combined run (e.g. -ac -opsec with cron persistence selected).
 
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "[DRY-RUN] Would remove any existing PatchMe/PurgeMe cron jobs."
@@ -2109,6 +2128,7 @@ randomize_c2_port() {
     return
   fi
   local attempt=0
+  local original_port="$C2_PORT"
   while [ "$attempt" -lt 50 ]; do
     C2_PORT=$(shuf -i "${min}-${max}" -n 1)
     if ! is_port_in_use "$C2_PORT"; then
@@ -2117,7 +2137,8 @@ randomize_c2_port() {
     fi
     attempt=$((attempt+1))
   done
-  error "Unable to find a free random C2 port in range $min-$max after 50 attempts."
+  C2_PORT="$original_port"
+  log "[WARN] Could not find a free random C2 port in $min-$max after 50 attempts; keeping configured port $C2_PORT."
 }
 
 # 2. Port knocking (simple knockd integration)
@@ -2230,16 +2251,24 @@ EOF
     fi
     log "C2 persistence enabled via systemd (unit: $svc)."
   else
-    # Ensure idempotency: remove any existing --c2-persist @reboot line before adding
-    if crontab -l 2>/dev/null | grep -q -- "--c2-persist"; then
-      crontab -l 2>/dev/null | grep -v -- "--c2-persist" | crontab - || true
-    fi
     if [ "$DRY_RUN" -eq 1 ]; then
-      echo "[DRY-RUN] Would add cron entry: @reboot /bin/bash $self --c2-persist"
+      echo "[DRY-RUN] Would remove any existing --c2-persist @reboot line and add: @reboot /bin/bash $self --c2-persist"
     else
+      # Ensure idempotency: remove any existing --c2-persist @reboot line before adding
+      if crontab -l 2>/dev/null | grep -q -- "--c2-persist"; then
+        crontab -l 2>/dev/null | grep -v -- "--c2-persist" | crontab - || true
+      fi
       (crontab -l 2>/dev/null; echo "@reboot /bin/bash $self --c2-persist") | crontab -
     fi
     log "C2 persistence enabled via cron @reboot."
+  fi
+  # The persistence unit re-invokes hotbox.sh with --c2-persist, which execs
+  # /etc/hotbox/c2-persist.sh. Warn loudly if the hook is missing so the
+  # operator knows persistence is wired up but won't actually do anything
+  # until they author the hook (e.g. a script that starts their C2 listener).
+  if [ ! -x /etc/hotbox/c2-persist.sh ]; then
+    log "[WARN] C2 persistence wired up, but /etc/hotbox/c2-persist.sh does not exist or is not executable."
+    log "[WARN] Create it with the command(s) to start your C2 listener, then 'chmod +x /etc/hotbox/c2-persist.sh'."
   fi
 }
 
@@ -2940,10 +2969,10 @@ main() {
 
 
   # --- C2 Feature Execution ---
-  # Note: setup_egress_filtering is deliberately deferred until after
-  # setup_firewall (below), because setup_firewall_iptables flushes the
-  # OUTPUT chain and resets the policy to ACCEPT, which would otherwise
-  # silently undo the egress rules.
+  # Note: setup_egress_filtering is deferred until the very end of main()
+  # (after firewall, fail2ban, auditd, blocklists, patchme/purgeme). It
+  # locks OUTPUT to DNS-only, which would otherwise kill every subsequent
+  # install_packages / curl the script does.
   if [[ "$SERVER_MODE" == "c2" || "$SERVER_MODE" == "both" ]]; then
     randomize_c2_port
     setup_port_knocking
@@ -2983,11 +3012,6 @@ main() {
   # Main global steps (skip when -sg)
   if [ "$SKIP_GLOBALS" -eq 0 ]; then
     setup_firewall
-    # Apply egress filtering AFTER setup_firewall, since setup_firewall_iptables
-    # flushes the OUTPUT chain and resets policy to ACCEPT.
-    if [[ "$SERVER_MODE" == "c2" || "$SERVER_MODE" == "both" ]]; then
-      setup_egress_filtering
-    fi
     setup_fail2ban
     # Apply SSH hardening in common phase if requested and not in harden-only path
     if [ "$HARDEN_REQUESTED" -eq 1 ] && { [ "$HARDEN_TARGET" = "ssh" ] || [ "$HARDEN_TARGET" = "both" ]; }; then
@@ -3003,6 +3027,15 @@ main() {
   # Apply PatchMe/PurgeMe once if either is enabled (covers both -opsec combined runs and interactive prompts)
   if [ "$ENABLE_PATCHME" = "yes" ] || [ "$ENABLE_PURGEME" = "yes" ]; then
     setup_patchme_purgeme
+  fi
+
+  # Egress filtering MUST be the last firewall change. It locks OUTPUT to
+  # DROP with only DNS/loopback/established allowed, which kills package
+  # installs and blocklist downloads. Run it after setup_fail2ban,
+  # setup_auditd, apply_ip_blocklists, and setup_patchme_purgeme — all
+  # of which may call install_packages or curl the internet.
+  if [ "$SKIP_GLOBALS" -eq 0 ] && [[ "$SERVER_MODE" == "c2" || "$SERVER_MODE" == "both" ]]; then
+    setup_egress_filtering
   fi
 
   log "Hotbox hardening complete."

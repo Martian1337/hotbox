@@ -71,7 +71,7 @@ When you select "C2" or "Both" at startup, Hotbox offers extra options tailored 
 - Process name obfuscation (best-effort)
 - Egress filtering (block outbound except allowed)
 - Log suppression for the chosen C2 port (rsyslog drop-in)
-- Persistence (systemd unit or @reboot cron)
+- Persistence (systemd unit or @reboot cron). The unit/cron entry re-invokes `hotbox.sh --c2-persist`, which execs `/etc/hotbox/c2-persist.sh`. You must create that hook yourself with the command(s) needed to start your C2 listener (Hotbox does not ship a listener); `chmod +x` it.
 - Dedicated service user
 - Self-signed TLS generation for C2 if paths not provided
 - Reverse proxy via Nginx with optional healthcheck endpoint
