@@ -1,4 +1,0 @@
-# Runtime artifacts produced by hotbox.sh
-hotbox.log
-hotbox_backup_*/
-hotbox_rollback.sh
