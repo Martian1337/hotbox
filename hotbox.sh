@@ -54,11 +54,10 @@ error() {
 }
 
 run_cmd() {
-  # Runs a command, respect dry-run mode
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "[DRY-RUN] $*"
   else
-    eval "$@"
+    "$@"
   fi
 }
 
@@ -624,6 +623,33 @@ prompt_day_of_month() {
   done
 }
 
+normalize_dow() {
+  local input="$1"
+  case "${input,,}" in
+    0|sun|sunday)    echo "0" ;;
+    1|mon|monday)    echo "1" ;;
+    2|tue|tuesday)   echo "2" ;;
+    3|wed|wednesday) echo "3" ;;
+    4|thu|thursday)  echo "4" ;;
+    5|fri|friday)    echo "5" ;;
+    6|sat|saturday)  echo "6" ;;
+    7)               echo "0" ;;  # cron treats 7 as Sunday too
+    *) return 1 ;;
+  esac
+}
+
+prompt_frequency_choice() {
+  local label="$1"; local default="${2:-weekly}"; local ans
+  while true; do
+    read -rp "Frequency for $label (daily/weekly/monthly) [$default]: " ans
+    ans=${ans:-$default}
+    case "${ans,,}" in
+      daily|weekly|monthly) echo "${ans,,}"; return 0 ;;
+      *) echo "Choose daily, weekly, or monthly." ;;
+    esac
+  done
+}
+
 prompt_schedule() {
   # Args: label, default_freq, default_minute, default_dow, default_hour, default_dom
   local label="$1"; local dfreq="${2:-weekly}"; local dmin="${3:-0}"; local ddow="${4:-0}"; local dhour="${5:-3}"; local ddom="${6:-1}"
@@ -695,7 +721,7 @@ prompt_ip() {
       echo "$ip"
       return 0
     else
-      echo "Invalid IPv4 address."
+      echo "Invalid IP address (IPv4 or IPv6 expected)."
     fi
   done
 }
@@ -769,7 +795,11 @@ backup_configs() {
   backup_file /etc/fstab
   backup_file /etc/crontab
   backup_file /etc/cron.d/root
-  backup_file /etc/cron.d
+  if [ -d /etc/cron.d ]; then
+    mkdir -p "$BACKUP_DIR"
+    cp -a /etc/cron.d "$BACKUP_DIR/" 2>/dev/null || true
+    log "Backed up /etc/cron.d to $BACKUP_DIR"
+  fi
   backup_file /etc/iptables/rules.v4  # Debian-based iptables
   backup_file /etc/iptables/rules.v6
   backup_file /etc/sysconfig/iptables # RedHat iptables config
@@ -1021,15 +1051,11 @@ setup_firewall_iptables() {
       fi
     fi
     if [[ "$INSTALL_NGINX" == "yes" || "$INSTALL_APACHE" == "yes" ]]; then
-  run_cmd ip6tables -A INPUT -p tcp --dport 80 -j ACCEPT
-  run_cmd ip6tables -A INPUT -p tcp --dport 443 -j ACCEPT
+      run_cmd ip6tables -A INPUT -p tcp --dport 80 -j ACCEPT
+      run_cmd ip6tables -A INPUT -p tcp --dport 443 -j ACCEPT
     fi
-  if [ "$DRY_RUN" -eq 1 ]; then
-    echo "[DRY-RUN] Would save ip6tables rules to /etc/iptables/rules.v6"
-  else
     mkdir -p /etc/iptables || true
     ip6tables-save > /etc/iptables/rules.v6
-  fi
     log "ip6tables configured and saved."
   else
     if [ "$IPV6_ENABLED" = "yes" ]; then
@@ -1040,36 +1066,20 @@ setup_firewall_iptables() {
   # Save iptables rules persistently
   case "$PKG_MGR" in
     apt)
-      if [ "$DRY_RUN" -eq 1 ]; then
-        echo "[DRY-RUN] Would save iptables rules to /etc/iptables/rules.v4"
-      else
-        mkdir -p /etc/iptables || true
-        iptables-save > /etc/iptables/rules.v4
-      fi
+      mkdir -p /etc/iptables || true
+      iptables-save > /etc/iptables/rules.v4
       ;;
     yum|dnf)
-      if [ "$DRY_RUN" -eq 1 ]; then
-        echo "[DRY-RUN] Would save iptables rules to /etc/sysconfig/iptables"
-      else
-        mkdir -p /etc/sysconfig || true
-        service iptables save || iptables-save > /etc/sysconfig/iptables
-      fi
+      mkdir -p /etc/sysconfig || true
+      service iptables save || iptables-save > /etc/sysconfig/iptables
       ;;
     pacman)
-      if [ "$DRY_RUN" -eq 1 ]; then
-        echo "[DRY-RUN] Would save iptables rules to /etc/iptables/iptables.rules"
-      else
-        mkdir -p /etc/iptables || true
-        iptables-save > /etc/iptables/iptables.rules
-      fi
+      mkdir -p /etc/iptables || true
+      iptables-save > /etc/iptables/iptables.rules
       ;;
     zypper)
-      if [ "$DRY_RUN" -eq 1 ]; then
-        echo "[DRY-RUN] Would save iptables rules to /etc/sysconfig/iptables"
-      else
-        mkdir -p /etc/sysconfig || true
-        iptables-save > /etc/sysconfig/iptables
-      fi
+      mkdir -p /etc/sysconfig || true
+      iptables-save > /etc/sysconfig/iptables
       ;;
     *)
       ;;
@@ -1159,16 +1169,18 @@ setup_firewall_ufw() {
 
   # Allow SSH from allowed IP only
   if [ -n "$SSH_ALLOWED_IP" ]; then
-  run_cmd ufw allow from $SSH_ALLOWED_IP to any port 22 proto tcp
+    run_cmd ufw allow from "$SSH_ALLOWED_IP" to any port 22 proto tcp
   else
-  run_cmd ufw allow 22/tcp
+    run_cmd ufw allow 22/tcp
   fi
 
-  # Allow C2 port, optionally localhost only
-  if [ "$C2_LOCALONLY" = "yes" ]; then
-  run_cmd ufw allow from 127.0.0.1 to any port "$C2_PORT" proto tcp
-  else
-  run_cmd ufw allow "$C2_PORT"/tcp
+  # Allow C2 port only when in C2 or Both mode, optionally localhost only
+  if [[ "${SERVER_MODE:-}" == "c2" || "${SERVER_MODE:-}" == "both" ]]; then
+    if [ "$C2_LOCALONLY" = "yes" ]; then
+      run_cmd ufw allow from 127.0.0.1 to any port "$C2_PORT" proto tcp
+    else
+      run_cmd ufw allow "$C2_PORT"/tcp
+    fi
   fi
 
   # Allow HTTP/HTTPS if web servers installed
@@ -1262,18 +1274,6 @@ install_webservers() {
     fi
     enable_and_start_service "$APACHE_SERVICE" || true
   fi
-}
-
-check_disk_space() {
-  local need_kb=102400 # ~100MB
-  for mp in / /etc /var; do
-    local free
-    free=$(df -Pk "$mp" | awk 'NR==2{print $4}')
-    if [ -n "$free" ] && [ "$free" -lt "$need_kb" ]; then
-      preflight_add_fail "Low disk space on $mp (<100MB). Free space before proceeding."
-    fi
-  done
-
 }
 
 detect_tls_certs() {
@@ -1969,7 +1969,8 @@ setup_ld_preload_hiding() {
   if [ "$C2_LD_PRELOAD_HIDE" = "yes" ]; then
     local sofile="/usr/local/lib/libhideproc.so"
     local src="${sofile}.c"
-    cat > "$src" <<'EOF'
+    local _hide_name="${C2_FAKE_PROCNAME:-c2}"
+    cat > "$src" <<EOF
 #include <dirent.h>
 #include <string.h>
 #include <dlfcn.h>
@@ -1979,7 +1980,7 @@ struct dirent *readdir(DIR *dirp) {
   if (!orig_readdir) orig_readdir = (readdir_t)dlsym(RTLD_NEXT, "readdir");
   struct dirent *d;
   while ((d = orig_readdir(dirp))) {
-    if (strstr(d->d_name, "${C2_FAKE_PROCNAME:-c2}") == NULL) return d;
+    if (strstr(d->d_name, "$_hide_name") == NULL) return d;
   }
   return NULL;
 }
@@ -3022,11 +3023,7 @@ main() {
   log "Skipping global configuration steps (-sg)."
   fi
 
-  # If -opsec was specified in a combined run, set up PatchMe/PurgeMe now without prompting
-  if [ "$AUTO_OPSEC" -eq 1 ] && [ "$OPSEC_ONLY" -eq 0 ]; then
-    setup_patchme_purgeme
-  fi
-  # If enabled via prompts (not skipped) apply PatchMe/PurgeMe; -sg doesn't disable opsec
+  # Apply PatchMe/PurgeMe once if either is enabled (covers both -opsec combined runs and interactive prompts)
   if [ "$ENABLE_PATCHME" = "yes" ] || [ "$ENABLE_PURGEME" = "yes" ]; then
     setup_patchme_purgeme
   fi
