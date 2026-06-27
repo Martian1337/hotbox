@@ -562,7 +562,7 @@ validate_ip() {
 validate_cron_schedule() {
   # Basic validation: 5 space-separated fields
   local schedule="$1"
-  if [[ "$schedule" =~ ^(\S+\s+){4}\S+$ ]]; then
+  if [[ "$schedule" =~ ^([^[:space:]]+[[:space:]]+){4}[^[:space:]]+$ ]]; then
     return 0
   else
     return 1
@@ -892,8 +892,9 @@ if command -v ip6tables &>/dev/null; then
 fi
 if command -v ufw &>/dev/null; then
   ufw disable || true
-  [ -f "$BACKUP_DIR"/ufw.conf* ] && cp -a "$BACKUP_DIR"/ufw.conf* /etc/ufw/ufw.conf || true
-  [ -f "$BACKUP_DIR"/user.rules* ] && cp -a "$BACKUP_DIR"/user.rules* /etc/ufw/user.rules || true
+  # Iterate the glob so multiple/zero matches don't break the test
+  for _f in "$BACKUP_DIR"/ufw.conf*;   do [ -e "$_f" ] && cp -a "$_f" /etc/ufw/ufw.conf   || true; done
+  for _f in "$BACKUP_DIR"/user.rules*; do [ -e "$_f" ] && cp -a "$_f" /etc/ufw/user.rules || true; done
   ufw enable || true
 fi
 
@@ -1589,7 +1590,7 @@ harden_web() {
       fi
     fi
   fi
-  if command -v apachectl >/dev/null 2>&1 && [ -d /etc/httpd -o -d /etc/apache2 ]; then
+  if command -v apachectl >/dev/null 2>&1 && { [ -d /etc/httpd ] || [ -d /etc/apache2 ]; }; then
     local aconf
     if [ -d /etc/apache2 ]; then
       aconf="/etc/apache2/conf-available/hotbox-security.conf"
@@ -1973,11 +1974,15 @@ EOF
 # 2. Proxy Relay (SOCKS/HTTP via socat)
 setup_proxy_relay() {
   if [ "$C2_PROXY_RELAY" = "yes" ]; then
+    if [ -z "${C2_PROXY_PORT:-}" ] || [ -z "${C2_PORT:-}" ]; then
+      log "[WARN] C2_PROXY_PORT or C2_PORT is empty; skipping proxy relay."
+      return
+    fi
     install_packages socat
     if [ "$DRY_RUN" -eq 1 ]; then
       echo "[DRY-RUN] Would start socat relay TCP-LISTEN:$C2_PROXY_PORT -> 127.0.0.1:$C2_PORT"
     else
-      nohup socat TCP-LISTEN:$C2_PROXY_PORT,reuseaddr,fork TCP:127.0.0.1:$C2_PORT &
+      nohup socat "TCP-LISTEN:${C2_PROXY_PORT},reuseaddr,fork" "TCP:127.0.0.1:${C2_PORT}" &
     fi
     log "SOCKS/HTTP proxy relay enabled on $C2_PROXY_PORT -> $C2_PORT"
   fi
@@ -2052,11 +2057,20 @@ setup_traffic_shaping() {
 # 5. Multi-Listener Support
 setup_multi_listener() {
   if [ "$C2_MULTI_LISTENER" = "yes" ]; then
+    if [ -z "${C2_PORT:-}" ] || [ -z "${C2_LISTENER_PORTS:-}" ]; then
+      log "[WARN] C2_PORT or C2_LISTENER_PORTS empty; skipping multi-listener."
+      return
+    fi
+    install_packages socat
     for port in $C2_LISTENER_PORTS; do
+      if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+        log "[WARN] Skipping invalid listener port: $port"
+        continue
+      fi
       if [ "$DRY_RUN" -eq 1 ]; then
         echo "[DRY-RUN] Would start socat listener on $port forwarding to $C2_PORT"
       else
-        nohup socat TCP-LISTEN:$port,reuseaddr,fork TCP:127.0.0.1:$C2_PORT &
+        nohup socat "TCP-LISTEN:${port},reuseaddr,fork" "TCP:127.0.0.1:${C2_PORT}" &
       fi
       log "Additional C2 listener started on $port -> $C2_PORT"
     done
@@ -2143,30 +2157,38 @@ randomize_c2_port() {
 
 # 2. Port knocking (simple knockd integration)
 setup_port_knocking() {
-  if [ "$C2_PORTKNOCKING" = "yes" ]; then
-    install_packages knockd
-    local knock_seq="$C2_KNOCK_SEQUENCE"
-    local knockd_conf="/etc/knockd.conf"
-    backup_file "$knockd_conf"
-    if [ "$DRY_RUN" -eq 1 ]; then
-      echo "[DRY-RUN] Would write knockd config to $knockd_conf with sequence $knock_seq"
-    else
-      cat > "$knockd_conf" <<EOF
+  if [ "$C2_PORTKNOCKING" != "yes" ]; then
+    return
+  fi
+  # Strip whitespace and validate: must be N>=2 comma-separated ports 1-65535.
+  local knock_seq="${C2_KNOCK_SEQUENCE// /}"
+  if ! [[ "$knock_seq" =~ ^[0-9]+(,[0-9]+)+$ ]]; then
+    log "[WARN] C2_KNOCK_SEQUENCE invalid (need comma-separated ports, e.g. 1234,2345,3456); skipping port knocking."
+    return
+  fi
+  install_packages knockd
+  local knockd_conf="/etc/knockd.conf"
+  local close_seq
+  close_seq=$(awk -F, 'BEGIN{}{for(i=NF;i>=1;i--) printf "%s%s", $i, (i>1?",":"\n")}' <<<"$knock_seq")
+  backup_file "$knockd_conf"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would write knockd config to $knockd_conf with sequence $knock_seq (close: $close_seq)"
+  else
+    cat > "$knockd_conf" <<EOF
 [openC2]
     sequence    = $knock_seq
     seq_timeout = 5
     command     = iptables -I INPUT -p tcp --dport $C2_PORT -j ACCEPT
     tcpflags    = syn
 [closeC2]
-    sequence    = $(echo $knock_seq | awk -F, '{for(i=NF;i>=1;i--) printf $i (i>1?",":"\n") }')
+    sequence    = $close_seq
     seq_timeout = 5
     command     = iptables -D INPUT -p tcp --dport $C2_PORT -j ACCEPT
     tcpflags    = syn
 EOF
-      enable_and_start_service knockd
-    fi
-    log "Port knocking enabled for C2 port $C2_PORT (sequence: $knock_seq)"
+    enable_and_start_service knockd
   fi
+  log "Port knocking enabled for C2 port $C2_PORT (sequence: $knock_seq)"
 }
 
 # 3. Process obfuscation (rename process in /proc/self/comm)
@@ -2555,8 +2577,8 @@ prompt_c2_settings() {
   fi
   C2_REVERSE_PROXY=$(prompt_yesno "Enable reverse proxy for C2? (yes/no)" "no")
   if [ "$C2_REVERSE_PROXY" = "yes" ]; then
-    read -rp "Enter reverse proxy listen port: " C2_PROXY_PORT
-    read -rp "Enter backend (C2) port to proxy to: " C2_PROXY_BACKEND_PORT
+    C2_PROXY_PORT=$(prompt_port "Enter reverse proxy listen port" "8080")
+    C2_PROXY_BACKEND_PORT=$(prompt_port "Enter backend (C2) port to proxy to" "$C2_PORT")
   fi
   C2_HEALTHCHECK=$(prompt_yesno "Expose health check endpoint for C2? (yes/no)" "no")
   if [ "$C2_HEALTHCHECK" = "yes" ]; then
@@ -2609,7 +2631,12 @@ main() {
   # --c2-persist is the entry point for the systemd/cron persistence units.
   # It runs the user-provided hook at /etc/hotbox/c2-persist.sh (if any) and exits,
   # so the unit doesn't crash with "Unknown argument" on every boot.
-  if [[ "${1:-}" == "--c2-persist" ]]; then
+  # Scan all positional args (not just $1) so flag order doesn't matter.
+  local _is_persist=0
+  for _arg in "$@"; do
+    if [ "$_arg" = "--c2-persist" ]; then _is_persist=1; break; fi
+  done
+  if [ "$_is_persist" -eq 1 ]; then
     local hook="/etc/hotbox/c2-persist.sh"
     if [ -x "$hook" ]; then
       exec "$hook"
@@ -2978,8 +3005,10 @@ main() {
     setup_port_knocking
     obfuscate_c2_process
     setup_log_suppression
-    setup_c2_persistence
+    # Create the dedicated user BEFORE wiring persistence — the systemd unit
+    # written by setup_c2_persistence references User=${C2_USER:-root}.
     setup_c2_user
+    setup_c2_persistence
     # Obtain ACME cert first to populate C2_TLS_CERT/KEY if desired
     setup_acme_cert
     setup_c2_tls
