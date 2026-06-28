@@ -4,6 +4,8 @@
 # License: MIT
 # Usage: sudo ./hotbox.sh [flags]
 
+HOTBOX_VERSION="0.5.0"
+
 SSH_ALLOWED_IP="127.0.0.1"
 IPV6_ENABLED="yes"
 FIREWALL_BACKEND="iptables"
@@ -38,18 +40,70 @@ SKIP_OPSEC_PROMPTS=${SKIP_OPSEC_PROMPTS:-0}
 SKIP_PROMPTS=${SKIP_PROMPTS:-0}
 SERVER_MODE=${SERVER_MODE:-}
 
+# Gate for the "red team" / offensive-tradecraft features (LD_PRELOAD process
+# hiding, domain fronting, stager hosting, log suppression, process name
+# obfuscation, traffic shaping). Off by default — these features have no
+# place on a normal hardened server and reading "Hotbox" as a benign tool
+# requires them to be opt-in. Enable with --enable-redteam or set
+# HOTBOX_ENABLE_REDTEAM=1.
+ENABLE_REDTEAM=${HOTBOX_ENABLE_REDTEAM:-0}
+
+# Structured logging mode. Set with --log-format=json.
+LOG_FORMAT=${LOG_FORMAT:-text}
+
+# Config file path (settable via --config FILE). When set, the file is
+# sourced before arg parsing so its values become the defaults that
+# command-line flags can still override.
+CONFIG_FILE=${CONFIG_FILE:-}
+
 ### Helper Functions ###
 
+# Emit a single character escaped for inclusion in a JSON string.
+_json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  printf '%s' "$s"
+}
+
+_emit_log() {
+  # Args: level, message
+  local level="$1" msg="$2"
+  if [ "$LOG_FORMAT" = "json" ]; then
+    local ts
+    ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+    local line
+    line=$(printf '{"ts":"%s","level":"%s","msg":"%s"}' \
+      "$ts" "$level" "$(_json_escape "$msg")")
+    echo "$line"
+    echo "$line" >> "$LOGFILE"
+  else
+    echo -e "[$level] $msg"
+    echo -e "[$level] $msg" >> "$LOGFILE"
+  fi
+}
+
 log() {
-  local msg="$1"
-  echo -e "[INFO] $msg"
-  echo -e "[INFO] $msg" >> "$LOGFILE"
+  _emit_log "INFO" "$1"
 }
 
 error() {
   local msg="$1"
-  echo -e "[ERROR] $msg" >&2
-  echo -e "[ERROR] $msg" >> "$LOGFILE"
+  if [ "$LOG_FORMAT" = "json" ]; then
+    local ts
+    ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+    local line
+    line=$(printf '{"ts":"%s","level":"ERROR","msg":"%s"}' \
+      "$ts" "$(_json_escape "$msg")")
+    echo "$line" >&2
+    echo "$line" >> "$LOGFILE"
+  else
+    echo -e "[ERROR] $msg" >&2
+    echo -e "[ERROR] $msg" >> "$LOGFILE"
+  fi
   exit 1
 }
 
@@ -141,38 +195,66 @@ detect_pkg_manager() {
 
 # --- Help menu ---
 print_help() {
-  cat <<'EOF'
-Hotbox - Comprehensive Linux Server Hardening Script
+  cat <<EOF
+Hotbox $HOTBOX_VERSION - Comprehensive Linux Server Hardening Script
 
 Usage:
   sudo ./hotbox.sh [flags]
 
-Flags:
+Modes:
+  --auto, -a                Non-interactive: mode=both, install nginx+apache, defaults
+  -aw                       Web module only; combine with -nginx | -apache | -both
+  -nginx | -apache | -both  Web server choice (with -aw)
+  -ac                       C2 mode only (port 4444 default)
+  -opsec                    Enable PatchMe & PurgeMe (standalone: opsec-only)
+  --harden[=val], -harden   Harden SSH and/or Web. val: ssh|web|both (default: both)
+
+Presets:
+  --profile=NAME            Apply a named preset before parsing other flags.
+                            Available: cis-baseline (firewall, SSH hardening,
+                            fail2ban, auditd, /tmp hardening, no C2 features);
+                            web-baseline (firewall, nginx, TLS, fail2ban);
+                            c2-baseline (C2 mode with localhost-only defaults).
+                            Combine with --enable-redteam to opt into advanced
+                            C2 tradecraft features.
+
+Config:
+  --config=FILE             Source a shell config file before parsing flags;
+                            values become defaults that flags can still
+                            override. See hotbox.conf.example for the schema.
+
+Safety:
   --dry-run                 Preview actions without applying changes
   --preflight-only          Run preflight checks and exit (no changes)
-  -sg                       Apply only module-specific configs implied by flags (web/C2/opsec) and skip global prompts/steps; still prints summary
-  --auto, -a                Non-interactive: mode=both, install nginx+apache, C2 defaults
-  -aw                       Non-interactive: enable Web module (defaults to both); combine with -nginx | -apache | -both
-  -nginx | -apache | -both  Select which web server(s) to install when used with -aw
-  -ac                       Non-interactive: C2-only defaults (port 4444, no extras)
-  -opsec                    Enable PatchMe & PurgeMe (standalone: opsec-only config and exit)
-  --harden[=val], -harden   Harden SSH and/or Web. val: ssh|web|both (default: both). Standalone allowed.
+  -sg                       Apply only module-specific configs from flags;
+                            skip global prompts/steps; still prints summary.
+  --enable-redteam          Opt-in flag to enable advanced offensive-tradecraft
+                            C2 features (LD_PRELOAD process hiding, domain
+                            fronting, stager hosting, log suppression, process
+                            name obfuscation, traffic shaping). Without this
+                            flag these features are skipped with a warning,
+                            even if asked for via prompts or config.
+
+Output:
+  --log-format=FORMAT       text (default) or json. JSON emits one object
+                            per line: {"ts","level","msg"}.
+
+Misc:
+  --version                 Print version and exit
   -h, --help, ?, -?         Show this help and exit
 
 Examples:
-  user@hotbox$ sudo ./hotbox.sh --auto
-  user@hotbox$ sudo ./hotbox.sh -a
-  user@hotbox$ sudo ./hotbox.sh -aw -nginx
-  user@hotbox$ sudo ./hotbox.sh -aw -apache
-  user@hotbox$ sudo ./hotbox.sh -aw -both
-  user@hotbox$ sudo ./hotbox.sh -ac
-  user@hotbox$ sudo ./hotbox.sh -opsec
-  user@hotbox$ sudo ./hotbox.sh -opsec -aw -apache
-  user@hotbox$ sudo ./hotbox.sh --harden=ssh
-  user@hotbox$ sudo ./hotbox.sh -harden=web
-  user@hotbox$ sudo ./hotbox.sh --harden
-  user@hotbox$ SUMMARY_HOST_OVERRIDE=203.0.113.10 sudo ./hotbox.sh --auto
-- When running with --dry-run or --preflight-only, log messages are prefixed with [DRY-RUN] and/or [PREFLIGHT] to indicate context.
+  sudo ./hotbox.sh --auto
+  sudo ./hotbox.sh -aw -nginx
+  sudo ./hotbox.sh -ac
+  sudo ./hotbox.sh --profile=cis-baseline --dry-run
+  sudo ./hotbox.sh --config=/etc/hotbox/hotbox.conf
+  sudo ./hotbox.sh -ac --enable-redteam
+  sudo ./hotbox.sh --auto --log-format=json
+  SUMMARY_HOST_OVERRIDE=203.0.113.10 sudo ./hotbox.sh --auto
+
+When running with --dry-run or --preflight-only, log messages are tagged
+[DRY-RUN] and/or [PREFLIGHT] for context.
 EOF
 }
 
@@ -1947,6 +2029,7 @@ setup_patchme_purgeme() {
 # 1. Domain Fronting (Nginx)
 setup_domain_fronting() {
   if [ "$C2_DOMAIN_FRONTING" = "yes" ]; then
+    redteam_allowed "domain fronting" || return 0
     install_packages nginx
     local conf="/etc/nginx/conf.d/fronting.conf"
     if [ "$DRY_RUN" -eq 1 ]; then
@@ -1991,6 +2074,7 @@ setup_proxy_relay() {
 # 3. Advanced Process Hiding (LD_PRELOAD)
 setup_ld_preload_hiding() {
   if [ "$C2_LD_PRELOAD_HIDE" = "yes" ]; then
+    redteam_allowed "LD_PRELOAD process hiding" || return 0
     local sofile="/usr/local/lib/libhideproc.so"
     local src="${sofile}.c"
     local _hide_name="${C2_FAKE_PROCNAME:-c2}"
@@ -2028,6 +2112,7 @@ EOF
 # 4. Traffic Shaping/Throttling
 setup_traffic_shaping() {
   if [ "$C2_TRAFFIC_SHAPING" = "yes" ]; then
+    redteam_allowed "traffic shaping" || return 0
     # Ensure tc is available; install appropriate iproute package per distro
     if ! command -v tc >/dev/null 2>&1; then
       case "$PKG_MGR" in
@@ -2110,6 +2195,7 @@ setup_remote_logging() {
 # 8. Stager/Dropper Hosting
 setup_stager_hosting() {
   if [ "$C2_STAGER_HOSTING" = "yes" ]; then
+    redteam_allowed "stager hosting" || return 0
     if [ "$DRY_RUN" -eq 1 ]; then
       echo "[DRY-RUN] Would create /var/www/html/stagers and copy $(basename "$C2_STAGER_FILE")"
     else
@@ -2194,6 +2280,7 @@ EOF
 # 3. Process obfuscation (rename process in /proc/self/comm)
 obfuscate_c2_process() {
   if [ "$C2_OBFUSCATE_PROCESS" = "yes" ] && [ -n "${C2_FAKE_PROCNAME:-}" ]; then
+    redteam_allowed "process name obfuscation" || return 0
     echo "$C2_FAKE_PROCNAME" > /proc/self/comm 2>/dev/null || true
     log "Process name obfuscated to $C2_FAKE_PROCNAME (note: only works for some binaries)"
   fi
@@ -2222,6 +2309,7 @@ setup_egress_filtering() {
 # 5. Log suppression (disable syslog for C2 port/process)
 setup_log_suppression() {
   if [ "$C2_SUPPRESS_LOGS" = "yes" ]; then
+    redteam_allowed "log suppression" || return 0
     local dropfile="/etc/rsyslog.d/99-hotbox-c2-$C2_PORT.conf"
     local line=':msg, contains, "/'$C2_PORT'" ~'
     if [ "$DRY_RUN" -eq 1 ]; then
@@ -2627,6 +2715,82 @@ prompt_c2_settings() {
   fi
 }
 
+# Source a user-supplied config file. Bash syntax: KEY=value lines that set
+# any of the variables declared at the top of this script (SSH_ALLOWED_IP,
+# IPV6_ENABLED, C2_PORT, ENABLE_PATCHME, etc.). See hotbox.conf.example.
+load_config_file() {
+  local f="$1"
+  if [ -z "$f" ]; then
+    return 0
+  fi
+  if [ ! -f "$f" ]; then
+    error "--config: file not found: $f"
+  fi
+  if [ ! -r "$f" ]; then
+    error "--config: file not readable: $f"
+  fi
+  # shellcheck disable=SC1090
+  . "$f"
+  log "Loaded config file: $f"
+}
+
+# Apply a named preset. Sets the same variables a user would have set
+# interactively or via flags. Called BEFORE arg parsing finalizes, so
+# command-line flags override the preset.
+apply_profile() {
+  local name="$1"
+  case "$name" in
+    cis-baseline)
+      # Safe, broadly-applicable hardening baseline. No C2, no web.
+      SERVER_MODE="${SERVER_MODE:-}"   # leave unset → prompts for mode if interactive
+      [ -z "$SERVER_MODE" ] && SERVER_MODE="web"  # baseline doesn't need C2
+      INSTALL_NGINX="no"; INSTALL_APACHE="no"
+      ENABLE_AUDITD="yes"
+      ENABLE_TMP_HARDEN="yes"
+      ENABLE_BLOCKLISTS="no"
+      ENABLE_PATCHME="yes"
+      ENABLE_PURGEME="no"
+      HOTBOX_PROFILE_REQUESTS_HARDEN="ssh"
+      SKIP_PROMPTS=1; SKIP_WEB_PROMPTS=1; SKIP_C2_PROMPTS=1; SKIP_OPSEC_PROMPTS=1
+      log "Applied profile: cis-baseline (firewall, SSH hardening, fail2ban, auditd, /tmp hardening, PatchMe)"
+      ;;
+    web-baseline)
+      SERVER_MODE="web"
+      INSTALL_NGINX="yes"; INSTALL_APACHE="no"
+      ENABLE_AUDITD="no"
+      ENABLE_TMP_HARDEN="yes"
+      ENABLE_PATCHME="yes"
+      HOTBOX_PROFILE_REQUESTS_HARDEN="both"
+      SKIP_PROMPTS=1; SKIP_WEB_PROMPTS=1; SKIP_C2_PROMPTS=1; SKIP_OPSEC_PROMPTS=1
+      log "Applied profile: web-baseline (firewall, nginx, TLS, fail2ban, /tmp hardening, PatchMe, SSH+web hardening)"
+      ;;
+    c2-baseline)
+      SERVER_MODE="c2"
+      C2_PORT=${C2_PORT:-4444}
+      C2_LOCALONLY="yes"
+      INSTALL_NGINX="no"; INSTALL_APACHE="no"
+      ENABLE_PATCHME="no"; ENABLE_PURGEME="no"
+      SKIP_PROMPTS=1; SKIP_C2_PROMPTS=1; SKIP_OPSEC_PROMPTS=1
+      log "Applied profile: c2-baseline (C2 mode, port $C2_PORT, localhost-only)"
+      ;;
+    *)
+      error "Unknown profile: $name (use cis-baseline, web-baseline, or c2-baseline)"
+      ;;
+  esac
+}
+
+# Returns 0 if the named C2 feature is permitted to run. "Advanced" features
+# (process hiding, log suppression, domain fronting, stager hosting, etc.)
+# require --enable-redteam. Use in feature setup functions.
+redteam_allowed() {
+  local feature="$1"
+  if [ "${ENABLE_REDTEAM:-0}" -eq 1 ]; then
+    return 0
+  fi
+  log "[WARN] Feature '$feature' requires --enable-redteam (or HOTBOX_ENABLE_REDTEAM=1); skipping."
+  return 1
+}
+
 main() {
   # --c2-persist is the entry point for the systemd/cron persistence units.
   # It runs the user-provided hook at /etc/hotbox/c2-persist.sh (if any) and exits,
@@ -2648,6 +2812,37 @@ main() {
   # Parse args (support multiple flags) BEFORE heavy checks so help works without root
   local AUTO_ALL=0 AUTO_WEBSERVER="" AUTO_C2=0 AUTO_OPSEC=0 OPSEC_ONLY=0
   local HARDEN_REQUESTED=0 HARDEN_TARGET="both" HARDEN_ONLY=0
+  local PROFILE_NAME=""
+
+  # First pass: pull out --config / --log-format / --profile so they take
+  # effect before any subsequent flag overrides their defaults. Also
+  # handles --version / --help so they don't require root.
+  local _i _filtered=()
+  for _i in "$@"; do
+    case "$_i" in
+      --config=*)     CONFIG_FILE="${_i#*=}" ;;
+      --log-format=*) LOG_FORMAT="${_i#*=}"
+                      case "$LOG_FORMAT" in text|json) : ;;
+                        *) echo "[ERROR] --log-format: $LOG_FORMAT (use text|json)" >&2; exit 1 ;;
+                      esac ;;
+      --profile=*)    PROFILE_NAME="${_i#*=}" ;;
+      --enable-redteam) ENABLE_REDTEAM=1 ;;
+      --version)      echo "hotbox $HOTBOX_VERSION"; exit 0 ;;
+      -h|--help|\?|\-\?) print_help; exit 0 ;;
+      *) _filtered+=("$_i") ;;
+    esac
+  done
+  set -- "${_filtered[@]}"
+
+  load_config_file "$CONFIG_FILE"
+  if [ -n "$PROFILE_NAME" ]; then
+    apply_profile "$PROFILE_NAME"
+    if [ -n "${HOTBOX_PROFILE_REQUESTS_HARDEN:-}" ]; then
+      HARDEN_REQUESTED=1
+      HARDEN_TARGET="$HOTBOX_PROFILE_REQUESTS_HARDEN"
+    fi
+  fi
+
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --dry-run)
@@ -2675,8 +2870,6 @@ main() {
       --harden=*|-harden=*)
         HARDEN_REQUESTED=1; HARDEN_TARGET="${1#*=}"; HARDEN_TARGET=$(echo "$HARDEN_TARGET" | tr 'A-Z' 'a-z');
         case "$HARDEN_TARGET" in ssh|web|both) : ;; *) echo "[ERROR] Invalid value for --harden: $HARDEN_TARGET (use ssh|web|both)" >&2; print_help; exit 1 ;; esac ;;
-      -h|--help|\?|\-\?)
-        print_help; exit 0 ;;
       *)
         echo "[ERROR] Unknown or unsupported argument: $1" >&2; echo; print_help; exit 1 ;;
     esac
