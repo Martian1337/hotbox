@@ -4,6 +4,62 @@
 
 **Hotbox** is a comprehensive Linux server hardening script designed to improve the security posture of any Linux system. Originally tailored for Command and Control (C2) servers, Hotbox offers modular, cross-platform hardening features that benefit all Linux servers from web servers to VPN gateways.
 
+## Quickstart
+
+```bash
+# Install hotbox into /usr/local/sbin/hotbox
+curl -fsSL https://raw.githubusercontent.com/Martian1337/hotbox-test/main/install.sh | sudo bash
+
+# Validate environment without making any changes
+sudo hotbox --preflight-only
+
+# Dry-run a known-safe baseline so you can see exactly what would change
+sudo hotbox --profile=cis-baseline --dry-run
+
+# Apply the baseline for real
+sudo hotbox --profile=cis-baseline
+```
+
+For reproducible / non-interactive runs (CI, Ansible, Terraform), point Hotbox
+at a config file:
+
+```bash
+sudo hotbox --config=/etc/hotbox/hotbox.conf
+```
+
+See [`hotbox.conf.example`](hotbox.conf.example) for the complete schema.
+
+## Profiles
+
+`--profile=NAME` applies a named bundle of settings, replacing the need to
+walk through prompts. Combine with `--dry-run` to preview.
+
+| Profile | Mode | What it enables |
+|---|---|---|
+| `cis-baseline` | web/none | iptables firewall, fail2ban, SSH hardening, auditd, `/tmp` hardening, PatchMe |
+| `web-baseline` | web | iptables firewall, nginx, strong TLS, fail2ban, `/tmp` hardening, PatchMe, SSH + web hardening |
+| `c2-baseline`  | c2  | C2 mode on port 4444, localhost-only |
+
+Profiles set defaults; subsequent flags on the same command line still
+override.
+
+## Red-team features
+
+The following features are **opt-in via `--enable-redteam`** (or
+`HOTBOX_ENABLE_REDTEAM=1`). Without that flag they are skipped with a
+warning even if requested via prompt or config file.
+
+- `C2_LD_PRELOAD_HIDE` — LD_PRELOAD-based process hiding
+- `C2_DOMAIN_FRONTING` — Nginx SNI-based domain fronting on 443
+- `C2_STAGER_HOSTING` — HTTP endpoint serving a payload file
+- `C2_OBFUSCATE_PROCESS` — best-effort process name rewrite via `/proc/self/comm`
+- `C2_TRAFFIC_SHAPING` — tc-based bandwidth throttling
+- `C2_SUPPRESS_LOGS` — rsyslog drop-in that silences messages mentioning the C2 port
+
+These exist for authorized red-team engagements and lab testing. The gate
+flag exists so a sysadmin using Hotbox to harden a production server can't
+accidentally invoke them.
+
 <details>
 <summary><strong>Features</strong> - click to expand</summary>
 
