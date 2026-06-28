@@ -1,0 +1,66 @@
+# Example hotbox configuration file.
+#
+# Use with: sudo ./hotbox.sh --config=/path/to/hotbox.conf
+#
+# The file is sourced as bash before flag parsing, so every variable below
+# becomes the script's default; flags on the command line still override.
+# Lines starting with '#' are comments.
+#
+# Tip: combine with --profile=NAME for a quick baseline, and override only
+# the knobs you care about here.
+
+# -------- Global --------
+SSH_ALLOWED_IP="0.0.0.0/0"     # Restrict SSH source; set to your jumpbox IP/CIDR
+IPV6_ENABLED="yes"
+FIREWALL_BACKEND="iptables"    # iptables | ufw
+SUMMARY_USE_FQDN="no"
+# SUMMARY_HOST_OVERRIDE="hotbox.example.com"
+
+# -------- Web --------
+INSTALL_NGINX="no"
+INSTALL_APACHE="no"
+
+# -------- fail2ban / auditd / /tmp / blocklists --------
+FAIL2BAN_BANTIME=3600
+FAIL2BAN_MAXRETRY=4
+ENABLE_AUDITD="no"
+ENABLE_TMP_HARDEN="no"
+ENABLE_BLOCKLISTS="no"
+ENABLE_SPAMHAUS="no"
+ENABLE_ETBLOCKS="no"
+
+# -------- OpSec (PatchMe / PurgeMe) --------
+ENABLE_PATCHME="no"
+PATCHME_SCHEDULE="0 3 * * 0"   # cron: Sundays 3 AM
+ENABLE_PURGEME="no"
+PURGEME_SCHEDULE="0 4 * * 0"   # cron: Sundays 4 AM
+
+# -------- C2 (only used when SERVER_MODE is c2 or both) --------
+# SERVER_MODE="c2"            # c2 | web | both — usually set via flag
+C2_PORT=4444
+C2_LOCALONLY="no"
+C2_RANDOMIZE_PORT="no"
+# C2_PORT_MIN=1024
+# C2_PORT_MAX=65535
+
+C2_REVERSE_PROXY="no"
+# C2_PROXY_PORT=8080
+# C2_PROXY_BACKEND_PORT=4444
+
+C2_TLS="no"
+# C2_TLS_CERT=/etc/ssl/c2/server.crt
+# C2_TLS_KEY=/etc/ssl/c2/server.key
+
+C2_PERSISTENCE="no"           # See README on writing /etc/hotbox/c2-persist.sh
+# C2_PERSIST_METHOD=systemd   # systemd | cron
+
+# -------- Red-team / offensive tradecraft --------
+# All of these require --enable-redteam (or HOTBOX_ENABLE_REDTEAM=1).
+# Without the gate flag they're silently skipped with a warning.
+C2_LD_PRELOAD_HIDE="no"
+C2_DOMAIN_FRONTING="no"
+C2_STAGER_HOSTING="no"
+C2_OBFUSCATE_PROCESS="no"
+C2_TRAFFIC_SHAPING="no"
+C2_SUPPRESS_LOGS="no"
+# HOTBOX_ENABLE_REDTEAM=1
