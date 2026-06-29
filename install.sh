@@ -3,10 +3,6 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/Martian1337/hotbox-test/main/install.sh | sudo bash
 #
-# Or pin a tagged release:
-#
-#   curl -fsSL https://raw.githubusercontent.com/Martian1337/hotbox-test/v0.5.0/install.sh | sudo HOTBOX_REF=v0.5.0 bash
-#
 # Downloads hotbox.sh to /usr/local/sbin/hotbox, makes it executable, and
 # prints a "you're ready" message. Does NOT run hotbox.sh — that's an
 # explicit follow-on step so an unsuspecting user can't run `curl | bash`
@@ -43,8 +39,8 @@ if ! head -n 1 "$tmp" | grep -q '^#!/bin/bash'; then
   echo "[ERROR] Downloaded file doesn't start with #!/bin/bash; refusing to install." >&2
   exit 1
 fi
-if ! grep -q 'HOTBOX_VERSION=' "$tmp"; then
-  echo "[ERROR] Downloaded file doesn't contain HOTBOX_VERSION marker; refusing to install." >&2
+if ! grep -q 'Author: Martian1337' "$tmp"; then
+  echo "[ERROR] Downloaded file doesn't look like hotbox.sh; refusing to install." >&2
   exit 1
 fi
 
@@ -64,9 +60,8 @@ fi
 
 install -m 0755 "$tmp" "$DEST"
 
-version=$(bash "$DEST" --version 2>/dev/null || echo "unknown")
 echo
-echo "Installed: $version  ->  $DEST"
+echo "Installed hotbox  ->  $DEST"
 echo
 echo "Next steps:"
 echo "  sudo $DEST --help"

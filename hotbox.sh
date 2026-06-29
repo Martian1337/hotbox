@@ -4,7 +4,6 @@
 # License: MIT
 # Usage: sudo ./hotbox.sh [flags]
 
-HOTBOX_VERSION="0.5.0"
 
 SSH_ALLOWED_IP="127.0.0.1"
 IPV6_ENABLED="yes"
@@ -196,7 +195,7 @@ detect_pkg_manager() {
 # --- Help menu ---
 print_help() {
   cat <<EOF
-Hotbox $HOTBOX_VERSION - Comprehensive Linux Server Hardening Script
+Hotbox - Comprehensive Linux Server Hardening Script
 
 Usage:
   sudo ./hotbox.sh [flags]
@@ -240,7 +239,6 @@ Output:
                             per line: {"ts","level","msg"}.
 
 Misc:
-  --version                 Print version and exit
   -h, --help, ?, -?         Show this help and exit
 
 Examples:
@@ -2816,7 +2814,7 @@ main() {
 
   # First pass: pull out --config / --log-format / --profile so they take
   # effect before any subsequent flag overrides their defaults. Also
-  # handles --version / --help so they don't require root.
+  # handles --help so it doesn't require root.
   local _i _filtered=()
   for _i in "$@"; do
     case "$_i" in
@@ -2827,7 +2825,6 @@ main() {
                       esac ;;
       --profile=*)    PROFILE_NAME="${_i#*=}" ;;
       --enable-redteam) ENABLE_REDTEAM=1 ;;
-      --version)      echo "hotbox $HOTBOX_VERSION"; exit 0 ;;
       -h|--help|\?|\-\?) print_help; exit 0 ;;
       *) _filtered+=("$_i") ;;
     esac
