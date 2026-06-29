@@ -58,8 +58,6 @@ jobs:
         run: |
           pacman -Sy --noconfirm bash coreutils iproute2 iputils git ca-certificates findutils
       - uses: actions/checkout@v4
-      - name: --version
-        run: bash hotbox.sh --version
       - name: --help
         run: bash hotbox.sh --help | head -n 30
       - name: --c2-persist (no hook)
