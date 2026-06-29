@@ -1,8 +1,101 @@
-# Hotbox - Linux Server Hardening Script
+# Hotbox — Linux Server Hardening Script
 
-## Overview
+[![CI](https://github.com/Martian1337/hotbox-test/actions/workflows/ci.yml/badge.svg)](https://github.com/Martian1337/hotbox-test/actions/workflows/ci.yml)
+![Version](https://img.shields.io/badge/version-0.5.0-blue)
+![License](https://img.shields.io/badge/license-MIT-green)
 
-**Hotbox** is a comprehensive Linux server hardening script designed to improve the security posture of any Linux system. Originally tailored for Command and Control (C2) servers, Hotbox offers modular, cross-platform hardening features that benefit all Linux servers from web servers to VPN gateways.
+**Hotbox** is a single-file Bash hardening script for Linux servers. It configures firewalls, SSH, fail2ban, auditd, TLS, automated patching, and — optionally — a C2 infrastructure layer for authorized red-team engagements. Everything is controlled through flags, environment variables, or a config file; no build step required.
+
+Tested on: Ubuntu 22.04/24.04 · Debian 12 · Fedora 40 · Rocky Linux 9 · Arch Linux
+
+## Quickstart
+
+```bash
+# Install to /usr/local/sbin/hotbox (runs as root, no changes to the system yet)
+curl -fsSL https://raw.githubusercontent.com/Martian1337/hotbox-test/main/install.sh | sudo bash
+
+# Validate environment without making any changes
+sudo hotbox --preflight-only
+
+# Preview what a baseline hardening run would do
+sudo hotbox --profile=cis-baseline --dry-run
+
+# Apply it for real
+sudo hotbox --profile=cis-baseline
+```
+
+For automated / non-interactive runs (CI, Ansible, cloud-init), use a config file:
+
+```bash
+cp hotbox.conf.example /etc/hotbox/hotbox.conf
+# edit to taste
+sudo hotbox --config=/etc/hotbox/hotbox.conf --profile=cis-baseline
+```
+
+See [`hotbox.conf.example`](hotbox.conf.example) for every available variable.
+
+## Flag Reference
+
+| Flag | Short | Description |
+|---|---|---|
+| `--version` | | Print version string and exit |
+| `--help` | `-h`, `?`, `-?` | Show help text and exit |
+| `--preflight-only` | | Run readiness checks (root, distro, network, disk, port conflicts) and exit; no changes |
+| `--dry-run` | | Print every action that would run, without executing it |
+| `--profile=NAME` | | Load a named preset before parsing other flags. Names: `cis-baseline`, `web-baseline`, `c2-baseline` |
+| `--config=FILE` | | Source a shell config file before parsing flags; sets variable defaults that flags still override |
+| `--log-format=FORMAT` | | `text` (default) or `json` — JSON emits one `{"ts","level","msg"}` object per line |
+| `--enable-redteam` | | Opt-in to advanced offensive-tradecraft features (see [Red-team features](#red-team-features)) |
+| `--auto` | `-a` | Non-interactive: mode=both, install nginx+apache, use all defaults |
+| `-aw` | | Skip web prompts (combine with `-nginx`, `-apache`, or `-both`) |
+| `-ac` | | Skip C2 prompts; use all C2 defaults |
+| `-opsec` | | Enable PatchMe+PurgeMe with default schedules, no prompts |
+| `-sg` | | Skip global prompts; apply only the modules implied by other flags |
+| `--harden[=ssh\|web\|both]` | `-harden` | Apply SSH and/or web hardening without a full setup run |
+| `--c2-persist` | | Entry point used by the persistence unit/cron; not for direct use |
+
+Environment overrides (all are also accepted in a `--config` file):
+
+| Variable | Default | Description |
+|---|---|---|
+| `SSH_ALLOWED_IP` | `127.0.0.1` | CIDR or IP that may reach SSH |
+| `FIREWALL_BACKEND` | `iptables` | `iptables` or `ufw` |
+| `IPV6_ENABLED` | `yes` | Apply IPv6 firewall rules |
+| `C2_PORT` | `4444` | C2 listener port |
+| `C2_LOCALONLY` | `no` | Bind C2 to localhost only |
+| `FAIL2BAN_BANTIME` | `3600` | Seconds to ban an offending IP |
+| `FAIL2BAN_MAXRETRY` | `4` | Failed attempts before ban |
+| `SUMMARY_HOST_OVERRIDE` | _(auto)_ | Force a specific IP/FQDN in the post-run summary |
+| `HOTBOX_ENABLE_REDTEAM` | `0` | Set to `1` to enable red-team features without the flag |
+
+## Profiles
+
+`--profile=NAME` loads a named bundle of defaults. Combine with `--dry-run` to preview.
+
+| Profile | Mode | What it enables |
+|---|---|---|
+| `cis-baseline` | web/none | iptables firewall, fail2ban, SSH hardening, auditd, `/tmp` hardening, PatchMe |
+| `web-baseline` | web | iptables firewall, Nginx, strong TLS, fail2ban, `/tmp` hardening, PatchMe, SSH + web hardening |
+| `c2-baseline` | c2 | C2 mode on port 4444, localhost-only binding |
+
+Profiles set defaults; subsequent flags and `--config` values still override.
+
+## Red-team features
+
+The following features require `--enable-redteam` (or `HOTBOX_ENABLE_REDTEAM=1`). Without that flag they are silently skipped with a warning, even if requested via prompt or config file. This prevents an operator using Hotbox to harden a production server from accidentally enabling offensive tooling.
+
+| Feature flag | What it does |
+|---|---|
+| `C2_LD_PRELOAD_HIDE=yes` | Compile and install an LD_PRELOAD library that hides the C2 process/port from userland tools |
+| `C2_DOMAIN_FRONTING=yes` | Configure Nginx to route by SNI/Host, proxying to the C2 backend |
+| `C2_STAGER_HOSTING=yes` | Serve a payload file over a local HTTP endpoint |
+| `C2_OBFUSCATE_PROCESS=yes` | Best-effort process name rewrite via `/proc/self/comm` |
+| `C2_TRAFFIC_SHAPING=yes` | `tc`-based bandwidth shaping on the C2 port |
+| `C2_SUPPRESS_LOGS=yes` | rsyslog drop-in that silences messages referencing the C2 port |
+
+These exist for authorized red-team engagements and lab testing only.
+
+---
 
 ## Quickstart
 
@@ -61,452 +154,262 @@ flag exists so a sysadmin using Hotbox to harden a production server can't
 accidentally invoke them.
 
 <details>
-<summary><strong>Features</strong> - click to expand</summary>
+<summary><strong>Features</strong> — click to expand</summary>
 
 ## Features
 
-### 1. **Cross-Platform Compatibility**
-- Supports major Linux distributions with automatic detection.
-- Uses appropriate package managers and service names per distro.
-- Works on Debian-based, RedHat-based, Arch-based, and Amazon Linux systems.
- - Sudo-compatible across supported distros: temporarily prevents package post-install service auto-start to avoid noisy systemctl errors in minimal or non-systemd environments.
+### Cross-Platform Compatibility
+- Detects distro automatically; uses the correct package manager and service names.
+- Supports Debian/Ubuntu, RHEL/Fedora/Rocky, Arch, and Amazon Linux.
+- Temporarily prevents post-install service auto-start in minimal/non-systemd containers.
 
-### 2. **Firewall Configuration**
-- Supports both `iptables` and `ufw` firewall management.
-- Configures default deny policies with exceptions for SSH and user-defined ports.
-- IPv6 firewall rules support.
-- Automatically opens ports needed for C2 or user-selected web servers.
+### Firewall Configuration
+- `iptables` or `ufw` backend (set via `FIREWALL_BACKEND` or flag).
+- Default-deny INPUT with exceptions for SSH and any ports opened by the current run.
+- IPv6 rules mirror IPv4 rules when `IPV6_ENABLED=yes`.
+- All rules are idempotent: re-running the same profile does not stack duplicate rules.
 
-### 3. **Package Installation**
-- Installs essential security packages: `curl`, `ipset`, `iptables`, `fail2ban`, `auditd`, `cron`, `openssl`.
-- Optional installation of web servers: Nginx, Apache, or both.
-- Handles package manager locks and network checks before installing.
+### Package Installation
+- Installs: `curl`, `ipset`, `iptables`, `fail2ban`, `auditd`, `cron`, `openssl`.
+- Optional web servers: Nginx, Apache, or both.
+- Handles package manager locks and validates network connectivity before attempting installs.
 
-### 4. **Web Server Installation (Optional)**
-- User can choose to install Nginx, Apache, both, or none.
-- Automatically adjusts Apache to listen on port 8080 if both servers are installed.
-- Enables and starts selected services.
-- Configures firewall accordingly.
+### Web Server Hardening
+- Strong TLS: TLS 1.2/1.3 only, hardened cipher suites, self-signed cert generated if none exists.
+- Detects existing certificates and prompts before overwriting; backs up before any change.
+- Apache automatically moves to port 8080 when both Nginx and Apache are installed.
 
-### 5. **Automatic Strong TLS/SSL Hardening**
-- **If Apache or Nginx is selected**, Hotbox enforces strong TLS configuration:
-  - Only allows TLS 1.2 and 1.3 with strong cipher suites.
-  - Installs a self-signed certificate if none exists.
-  - **Detects existing TLS/SSL configuration or certificates** for Apache or Nginx and prompts the user to skip or overwrite.
-  - Backs up existing TLS/SSL configuration before making changes.
-  - Applies changes to the correct config files per distro.
-- Ensures HTTPS is available on port 443 for both web servers.
+### Fail2ban
+- Protects SSH from brute-force. Ban time and max retries configurable via variables or prompts.
 
-### 6. **PatchMe and PurgeMe Scheduling (Optional)**
-- **PatchMe:** Automated system package updates and reboot on a customizable schedule.
-- **PurgeMe:** Automated log cleanup to truncate old logs on a customizable schedule.
-- Guided scheduling prompts: choose daily/weekly/monthly, day-of-week or day-of-month, hour and minute-no need to know cron syntax.
-- Jobs are added directly to root's crontab; you can still edit the crontab later if desired.
+### auditd
+- Optional; enables and starts the audit daemon.
 
-### 7. **Fail2ban Setup**
-- Configures Fail2ban with customizable ban time and max retry settings.
-- Protects SSH from brute-force attacks.
+### `/tmp` Hardening
+- Remounts `/tmp` with `noexec`, `nosuid`, `nodev`; updates `/etc/fstab`.
 
-### 8. **auditd Setup**
-- Optionally enables and starts auditd for system auditing.
+### IP Blocklists
+- Optional Spamhaus DROP and Emerging Threats IP blocklist download via `ipset`.
 
-### 9. **/tmp Hardening**
-- Optionally remounts `/tmp` with `noexec`, `nosuid`, and `nodev` options.
-- Updates `/etc/fstab` accordingly.
+### PatchMe / PurgeMe Scheduling
+- **PatchMe:** unattended system upgrades + reboot on a cron schedule.
+- **PurgeMe:** log rotation / cleanup on a cron schedule.
+- Guided prompts walk through frequency; no cron syntax required.
 
-### 10. **IP Blocklists**
-- Optionally downloads and applies Spamhaus DROP and Emerging Threats IP blocklists.
-- Uses `ipset` and firewall rules to block malicious IPs.
+### Backup and Rollback
+- Backs up `/etc/fstab`, crontab, iptables rules, and web server TLS configs before changes.
+- Generates `hotbox_rollback.sh` to undo all changes: restores backups, removes cron jobs, cleans up C2 artifacts (knockd, rsyslog drop-ins, Nginx proxy configs, LD_PRELOAD library, tc shaping rules, iptables DNAT rules, systemd persistence unit), and resets firewall policies.
 
-### 11. **C2 Mode (Optional)**
-When you select "C2" or "Both" at startup, Hotbox offers extra options tailored for operating a covert service:
+### Pretty Summary
+- Post-run summary shows detected listeners and configuration.
+- Can display the server's FQDN instead of IP when resolvable.
+- `SUMMARY_HOST_OVERRIDE` forces a specific value (useful behind NAT or on VPS).
 
-- Port selection and optional randomization
-- Localhost-only binding toggle
-- Port knocking (via knockd)
-- Process name obfuscation (best-effort)
-- Egress filtering (block outbound except allowed)
-- Log suppression for the chosen C2 port (rsyslog drop-in)
-- Persistence (systemd unit or @reboot cron). The unit/cron entry re-invokes `hotbox.sh --c2-persist`, which execs `/etc/hotbox/c2-persist.sh`. You must create that hook yourself with the command(s) needed to start your C2 listener (Hotbox does not ship a listener); `chmod +x` it.
-- Dedicated service user
-- Self-signed TLS generation for C2 if paths not provided
-- Reverse proxy via Nginx with optional healthcheck endpoint
-- Dynamic port forwarding (iptables DNAT with idempotent rule comments)
+### Structured Logging
+- `--log-format=json` emits every log line as a JSON object: `{"ts":"...","level":"INFO","msg":"..."}`.
+- Suitable for ingestion by log aggregators (Loki, Splunk, etc.).
 
-Notes and caveats:
-- LD_PRELOAD-based process hiding is intentionally not auto-enabled due to stability risks; prefer running your service with a benign name.
-- Domain fronting and ACME are advanced topics and not enabled by default here; integrate carefully if you need them.
-- Healthcheck adds a simple 200 OK endpoint to the reverse proxy if enabled.
-
-All C2 features are implemented to be idempotent where practical (drop-in configs, comment-tagged firewall rules, etc.).
-
-### 11.5. **Pretty Summary URLs**
-- Post-run summary can display either server IPs or FQDNs.
-- Opt-in during prompts: choose to use FQDN if available (falls back to IP if hostname -f isn't a fully-qualified domain).
- - Default is automatically set to “yes” when a resolvable FQDN is detected on the host.
- - Host selection logic:
-    - Prefers a public (non-RFC1918, non-link-local) IPv4 from `hostname -I`.
-    - Falls back to the first address if no public IPv4 is found.
-    - If you enable FQDN, `hostname -f` is used when it looks valid; otherwise falls back to the chosen IP.
-    - You can override the host shown in summary with `SUMMARY_HOST_OVERRIDE` (or `SUMMARY_HOST`). Example:
-       - `sudo SUMMARY_HOST_OVERRIDE=203.0.113.10 ./hotbox.sh`
- - Helpful prompt when only private IPs are detected:
-    - If you do not choose FQDN and Hotbox detects only private/local addresses, it will offer a one-time prompt to enter a public IP or FQDN to show in the summary.
-    - Press Enter to skip. This behaves the same as setting `SUMMARY_HOST_OVERRIDE` for that run.
-
-### 12. **Backup & Rollback**
-- Backs up critical files (`/etc/fstab`, crontab, iptables rules, web server TLS configs) before changes.
-- Generates a rollback script to undo changes if needed.
-- Rollback includes removing cron jobs, uninstalling web servers, and restoring previous TLS/SSL configs.
-
-### 13. **Interactive Prompts**
-- Interactive prompts with defaults for all configurable options.
-- Input validation for IP addresses, ports, and cron schedules.
-- Dry-run mode to preview changes without applying them.
+```bash
+sudo hotbox --profile=cis-baseline --log-format=json 2>&1 | tee /var/log/hotbox-run.json
+```
 
 </details>
 
 <details>
-<summary><strong>Automation flags (CI-friendly)</strong> - click to expand</summary>
+<summary><strong>C2 Mode</strong> — click to expand</summary>
+
+## C2 Mode
+
+Select C2 mode interactively or via `-ac` / `--profile=c2-baseline`. The following options are available:
+
+- **Port selection** and optional randomization (`C2_RANDOMIZE_PORT=yes`)
+- **Localhost-only binding** (`C2_LOCALONLY=yes`)
+- **Port knocking** via knockd — configure a door-knock sequence to open the C2 port on demand
+- **Persistence** — systemd unit or `@reboot` cron that re-invokes `hotbox.sh --c2-persist`, which execs `/etc/hotbox/c2-persist.sh`
+  - You must create that hook yourself with the commands to start your listener; `chmod +x` it
+  - Hotbox does not ship a listener
+- **Dedicated service user** for the C2 process
+- **Self-signed TLS** generated when cert paths are not provided
+- **Reverse proxy** — Nginx frontend with optional healthcheck endpoint
+- **Dynamic port forwarding** — iptables DNAT with idempotent comment tags
+- **Egress filtering** — block outbound except explicitly allowed destinations
+- **Remote logging** — forward syslog to a remote host
+
+Red-team additions (require `--enable-redteam`):
+- LD_PRELOAD process hiding, domain fronting, stager hosting, process name obfuscation, traffic shaping, log suppression
+
+### Changing the C2 port
+
+```bash
+# Interactive
+sudo hotbox            # choose C2 or Both → enter port at prompt
+
+# Non-interactive
+sudo C2_PORT=5555 hotbox -ac
+
+# Localhost-only
+sudo C2_PORT=5555 C2_LOCALONLY=yes hotbox -ac
+
+# Via config file
+echo 'C2_PORT=5555' >> /etc/hotbox/hotbox.conf
+sudo hotbox --config=/etc/hotbox/hotbox.conf -ac
+```
+
+</details>
+
+<details>
+<summary><strong>Automation flags (CI-friendly)</strong> — click to expand</summary>
 
 ## Automation flags
 
-Important behavior:
-- Module-specific automation flags skip prompts only for that module. Other prompts still appear unless you use `--auto` (full non-interactive).
-- Examples:
-   - `-aw` skips web prompts (combine with `-nginx`, `-apache`, or `-both`), but you'll still be asked global questions (SSH_ALLOWED_IP, IPv6, firewall backend, Fail2ban, etc.).
-   - `-ac` skips C2 prompts only; global prompts still appear.
-   - `-opsec` enables PatchMe/PurgeMe without prompting for their schedules when combined with other flags; defaults are applied.
+Module-specific flags skip prompts only for that module. Combine with `--auto` for a fully non-interactive run.
 
-- -sg (skip-globals)
-   - Apply only the module-specific configs implied by your flags (Web via `-aw` with selection flags, C2 via `-ac`, OpSec via `-opsec`).
-   - Skips all remaining global prompts and global configuration steps (firewall setup, Fail2ban, auditd, /tmp hardening, IP blocklists, and optional SSH hardening).
-   - Still prints the post-run summary if anything was applied so you can see what’s active.
-   - Combine with `--dry-run` or `--preflight-only` as needed.
-   - Examples:
-   - `user@hotbox$ sudo ./hotbox.sh -aw -nginx -sg`
-   - `user@hotbox$ sudo ./hotbox.sh -ac -sg`
-   - `user@hotbox$ sudo ./hotbox.sh -opsec -aw -nginx -sg`
+| Flag | What it skips |
+|---|---|
+| `--auto` / `-a` | Everything — mode=both, nginx+apache, all defaults |
+| `-aw [-nginx\|-apache\|-both]` | Web prompts only |
+| `-ac` | C2 prompts only (defaults: port 4444, not localhost-only) |
+| `-opsec` | PatchMe/PurgeMe prompts (default weekly schedules) |
+| `-sg` | All remaining global prompts after module flags are applied |
 
-Example startup notices (with tags):
-- `[DRY-RUN] [PREFLIGHT] Skipping Web module prompts (selected: nginx). Using defaults for web setup.`
-- `[DRY-RUN] Skipping OpSec prompts (-opsec). Using default PatchMe/PurgeMe schedules.`
-- `All interactive prompts are disabled (--auto). Using defaults for all modules.`
+Examples:
 
-- --auto (short: -a)
-   - Installs both webservers (nginx + apache) and configures C2 defaults; sets mode to "both" and skips interactive prompts.
-   - Combine with `--dry-run` or `--preflight-only` for safe CI flows.
-   - Example:
-   - `user@hotbox$ sudo ./hotbox.sh --auto`
-   - `user@hotbox$ sudo ./hotbox.sh --auto --dry-run`
-   - `user@hotbox$ sudo ./hotbox.sh -a`
+```bash
+# Fully automated run (web + C2, all defaults)
+sudo hotbox --auto
 
-- -aw (with -nginx | -apache | -both)
-   - Web-only automation. If only `-aw` is provided, defaults to `-both`.
-   - Select a specific server via `-nginx`, `-apache`, or `-both`.
-   - Skips only web prompts; other global prompts still appear unless combined with `--auto`.
-   - Examples:
-   - `user@hotbox$ sudo ./hotbox.sh -aw` (installs both)
-   - `user@hotbox$ sudo ./hotbox.sh -aw -nginx`
-   - `user@hotbox$ sudo ./hotbox.sh -aw -apache`
-   - `user@hotbox$ sudo ./hotbox.sh -aw -both`
-   - Combined example (skip web + opsec prompts, keep others interactive):
-   - `user@hotbox$ sudo ./hotbox.sh -opsec -aw -nginx`
+# Nginx only, skip web prompts, keep global prompts interactive
+sudo hotbox -aw -nginx
 
-- -ac
-   - C2-only automation with defaults (port 4444, not localhost-only, no extras).
-   - Skips only C2 prompts; other global prompts still appear unless combined with `--auto`.
-   - Examples:
-   - `user@hotbox$ sudo ./hotbox.sh -ac`
-   - `user@hotbox$ sudo ./hotbox.sh -ac`
+# C2 only with a custom port, skip C2 prompts
+sudo C2_PORT=5555 hotbox -ac
 
-- -opsec
-   - Enables PatchMe and PurgeMe with default weekly schedules.
-   - Standalone opsec-only mode: when used by itself (without other automation flags), Hotbox will only configure PatchMe/PurgeMe and exit. It skips C2/Web setup and network checks.
-   - Can also be combined with other automation flags to add PatchMe/PurgeMe alongside those operations. In combined runs, Hotbox applies default PatchMe/PurgeMe schedules without prompting.
-   - Examples:
-   - `user@hotbox$ sudo ./hotbox.sh -opsec`
-   - `user@hotbox$ sudo ./hotbox.sh -opsec -aw -nginx`
-   - `user@hotbox$ sudo ./hotbox.sh --auto -opsec`
-   - `user@hotbox$ sudo ./hotbox.sh -opsec -aw -nginx -sg`
+# Opsec-only: schedule PatchMe+PurgeMe and exit
+sudo hotbox -opsec
 
-- --harden[=ssh|web|both] (short: -harden[=val])
-   - Apply hardening modules without running full setup. Default is `both`.
-   - ssh: disables password auth, limits root login, sets modern Kex/MAC/Ciphers, optional AllowUsers via `SSH_ALLOWED_USERS`.
-   - web: adds security headers and disables server tokens for detected web servers (nginx/apache). Requires nginx or apache to already be installed/configured on the system or by Hotbox in the same run.
-   - Standalone harden-only mode: when used by itself (no other automation flags), Hotbox backs up configs, applies requested hardening, and exits. Network checks are skipped.
-   - Examples:
-   - `user@hotbox$ sudo ./hotbox.sh --harden=ssh`
-   - `user@hotbox$ sudo ./hotbox.sh -harden=web`
-   - `user@hotbox$ sudo ./hotbox.sh --harden`
+# Hardening pass only (no full setup)
+sudo hotbox --harden=ssh
+sudo hotbox --harden=web
+sudo hotbox --harden
 
-- Useful environment overrides
-   - `SUMMARY_HOST_OVERRIDE` to force summary host (e.g., on VPS/NAT):
-      - `user@hotbox$ SUMMARY_HOST_OVERRIDE=203.0.113.10 sudo ./hotbox.sh --auto`
-   - `SSH_ALLOWED_IP`, `FIREWALL_BACKEND`, `IPV6_ENABLED` to predefine common choices:
-   - `user@hotbox$ sudo SSH_ALLOWED_IP=203.0.113.20 FIREWALL_BACKEND=iptables IPV6_ENABLED=yes ./hotbox.sh -ac`
-   - `FAIL2BAN_BANTIME`, `FAIL2BAN_MAXRETRY` to tweak Fail2ban without prompts.
+# CI-safe dry run with JSON output
+sudo hotbox --profile=cis-baseline --dry-run --log-format=json
+
+# Override summary host (NAT/VPS)
+sudo SUMMARY_HOST_OVERRIDE=203.0.113.10 hotbox --auto
+```
 
 </details>
 
 <details>
-<summary><strong>Help and shortcuts</strong> - click to expand</summary>
-
-## Getting help
-
-- Show help:
-   - `user@hotbox$ sudo ./hotbox.sh --help`
-   - `user@hotbox$ sudo ./hotbox.sh -h`
-   - `user@hotbox$ sudo ./hotbox.sh ?`
-   - `user@hotbox$ sudo ./hotbox.sh -?`
-
-Notes:
-- Help output can be shown without elevated privileges; other operations require root/sudo.
-- For safe checks in CI or first runs, prefer `--preflight-only` or `--dry-run`.
-
-</details>
-
-<details>
-<summary><strong>Changing the C2 port</strong> - click to expand</summary>
-
-## Change the C2 port
-
-You can set the C2 listener port either interactively or non-interactively.
-
-- Interactive
-   - Run the script and choose C2 or Both when prompted; enter your desired port at the C2 port prompt.
-   - Example:
-      - `sudo ./hotbox.sh` → choose C2 or Both → enter the port
-
-- Non-interactive (env override)
-   - C2-only automation:
-      - `sudo C2_PORT=5555 ./hotbox.sh -ac`
-   - Full auto (web + C2):
-      - `sudo C2_PORT=5555 ./hotbox.sh -a`
-   - Note: In auto mode the default port is 4444; setting `C2_PORT` overrides it.
-
-- Optional: restrict to localhost only
-   - Add `C2_LOCALONLY=yes` to keep the C2 listener accessible only from the host:
-      - `sudo C2_PORT=5555 C2_LOCALONLY=yes ./hotbox.sh -ac`
-
-- Preflight-only validation
-   - Check readiness without applying changes:
-      - `sudo C2_PORT=5555 ./hotbox.sh --preflight-only -ac`
-
-Tips:
-- Don’t pass `-sg` if you want firewall rules updated; the firewall is applied in the global steps.
-- If using reverse proxy or extra listeners, also set `C2_PROXY_PORT` or `C2_LISTENER_PORTS` as needed.
-
-</details>
-
-<details>
-<summary><strong>Quick reference: services & ports</strong> - click to expand</summary>
+<summary><strong>Services and ports</strong> — click to expand</summary>
 
 ## Services and ports (after a successful run)
 
-- When Nginx only:
-   - HTTP: 80
-   - HTTPS: 443
-- When Apache only:
-   - HTTP: 80 (HTTPS 443 if SSL is enabled/configured)
-- When Nginx + Apache (both):
-   - Nginx: 80 and 443
-   - Apache: 8080 (moved from 80 to avoid conflict), 443 if enabled and not fronted by Nginx
-- C2 mode (when selected):
-   - C2 TCP: your chosen port (default 4444). Optional: localhost-only
-   - Reverse proxy (optional): chosen proxy port -> backend C2 port
-   - Domain fronting (optional): 443 with SNI mapped to your C2 backend
-   - Proxy relay (optional): chosen relay port -> C2 port
-   - Extra listeners (optional): space-separated additional ports
-
-The script prints a post-run summary of detected listeners and configuration so you can confirm what’s active.
+| Mode | Service | Port |
+|---|---|---|
+| Nginx only | HTTP | 80 |
+| | HTTPS | 443 |
+| Apache only | HTTP | 80 |
+| | HTTPS | 443 (if TLS enabled) |
+| Nginx + Apache | Nginx HTTP/HTTPS | 80, 443 |
+| | Apache | 8080 (moved from 80) |
+| C2 (any mode) | C2 TCP | your chosen port (default 4444) |
+| | Reverse proxy (optional) | proxy port → C2 backend |
+| | Domain fronting (optional) | 443 (SNI-based) |
+| | Dynamic forward (optional) | DNAT rule → C2 backend |
 
 </details>
 
 <details>
-<summary><strong>Usage</strong> - click to expand</summary>
-
-## Usage
-
-### Prerequisites
-
-- **Run as root or with sudo.**
-- **Ensure no other package managers are running.**
-- **Internet connectivity is required** (for package installation and blocklist downloads).
-
-### Running Hotbox
-
-#### Local Execution
-
-Clone the repo or run via a one-liner. Execute the script as root. You'll be guided through mode selection (C2, Web, or Both) and feature toggles.
-
-### Dry-Run Mode
-
-See what changes would be made without applying them:
-
-Use `--dry-run` to preview actions without applying changes. Backups and rollback generation are skipped in dry-run.
-
-### Preflight Mode
-
-Run preflight checks without making any changes:
-
-- `--preflight-only` runs a full readiness assessment (root, distro/pmgr detection, network/DNS, disk space, port conflicts, firewall backend availability, and feature-specific prerequisites) and prints a PASS/WARN/FAIL summary.
-- Use this when you want to validate a target host before allowing Hotbox to make changes.
-- Preflight differs from dry-run: dry-run simulates actions and prints the exact commands, while preflight validates the environment and inputs before any action.
-
-### Rollback
-
-If something goes wrong, run the rollback script generated in the working directory to undo changes:
-
-Run `./hotbox_rollback.sh` as root to undo Hotbox changes. The rollback restores backups, removes cron jobs added by Hotbox, cleans up C2-related artifacts (knockd config, rsyslog drop-ins, nginx reverse-proxy files, LD_PRELOAD library and preload entry, tc traffic shaping, iptables DNAT rules with Hotbox comments, systemd persistence unit), and attempts to restore firewall and webserver configs.
-
-### Local VM vs public server
-
-- Local VM/testing:
-  - Prefer leaving ACME and domain fronting disabled.
-  - Set `SSH_ALLOWED_IP` to your workstation IP or private subnet if needed; for a single host test, `127.0.0.1` is fine.
-  - If you choose C2 localhost-only, the firewall will only admit connections from the host itself.
-- Public-facing server:
-  - Use a static public IP or DNS that resolves correctly before enabling ACME.
-  - Set `SSH_ALLOWED_IP` to your office/VPN egress IP (avoid 0.0.0.0/0). If you don’t know it, leave default and update later.
-  - Consider enabling Fail2ban, auditd, PatchMe, and blocklists.
-
-### Step-by-Step User Interaction
-
-This section shows both flows so you can skim only what you need.
-
-#### If you choose C2 mode
-
-1. C2 port (default 4444)
-2. Restrict to localhost only (yes/no)
-3. Optional features: randomize port, port knocking (sequence), process name obfuscation, egress filter, log suppression, persistence (systemd/cron and user), TLS for C2 (self-signed or provided), reverse proxy + healthcheck, dynamic port forwarding, ACME/domain fronting, proxy relay, remote logging, stager hosting, LD_PRELOAD hiding, traffic shaping, multi-listener
-4. Global prompts: SSH_ALLOWED_IP, IPv6, firewall backend, FQDN in summary (yes/no), auditd, /tmp harden, blocklists (Spamhaus/ET), Fail2ban settings, PatchMe/PurgeMe schedules
-5. The script will configure firewall rules specific to C2 choices and print a ports summary at the end
-
-#### If you choose Web mode
-
-1. Web server choice (none/nginx/apache/both)
-2. If nginx or apache is chosen and no valid certs are detected, a self-signed cert will be created
-3. Strong TLS is applied (TLS 1.2/1.3, hardened ciphers)
-4. Apache is moved to 8080 if both nginx and apache are installed
-5. Global prompts: SSH_ALLOWED_IP, IPv6, firewall backend, FQDN in summary (yes/no), auditd, /tmp harden, blocklists, Fail2ban, PatchMe/PurgeMe
-6. The script will configure firewall rules accordingly and print a ports summary at the end
-
-#### SSH_ALLOWED_IP guidance
-
-- Use your own public egress IP (or VPN egress IP) for production.
-- For local-only testing, `127.0.0.1` permits SSH only from the machine itself.
-- If you don’t know the exact IP now, you can accept the default and update iptables/UFW later.
-
-**Tip:**  
-For production use, always review the script and run in dry-run mode first to preview changes.
-
-</details>
-
-<details>
-<summary><strong>Concepts</strong> - Domain fronting, port knocking, DNAT, port randomization, LD_PRELOAD hiding, process obfuscation (click to expand)</summary>
+<summary><strong>Concepts</strong> — domain fronting, port knocking, DNAT, LD_PRELOAD hiding (click to expand)</summary>
 
 ## Concepts
 
-### Domain Fronting (high-level)
-- What it is: A technique where the TLS SNI/outer hostname points to a widely allowed front domain (often a CDN), while the HTTP Host header or request path targets a different backend. The front network routes the request internally based on the inner metadata.
-- Reality check: Most major CDNs have disabled classic domain fronting; success is situational and fragile. Treat it as experimental and verify in a lab.
-- In Hotbox: If you enable domain fronting, Nginx can be configured so specific SNI/Host values proxy to your backend service. You must provide valid DNS/TLS for the front domain, and test carefully.
-- Learn more: https://en.wikipedia.org/wiki/Domain_fronting
- - When to use:
-    - You control the front domain and backend and your provider explicitly allows the behavior.
-    - You need HTTP(S)-aware routing (per-hostname/SNI) and blending with permitted egress.
-    - You’ve validated legal/ToS implications and have monitoring to detect breakage.
- - When not to use:
-    - Your CDN/host forbids it or frequently breaks it; you need reliability.
-    - You can’t provision matching DNS/TLS or prove ownership of the front.
-    - You expect it to bypass modern censors/filters-assume it won’t.
+### Domain Fronting
+Routes traffic through a CDN front domain while the inner request targets a different backend via HTTP Host header. Most major CDNs have disabled this; treat it as experimental. Requires `--enable-redteam`.
 
-### Port Knocking (open a port on demand)
-- What it is: A client sends a short, secret sequence of connection attempts to closed ports (e.g., 7000→8000→9000). A daemon watches for the sequence and temporarily opens a protected port (e.g., SSH or C2) via firewall rules.
-- Security note: This obscures services from casual scans but is not a silver bullet. Use strong auth on the opened service. Consider Single Packet Authorization (SPA) for stronger designs.
-- In Hotbox: When enabled, knockd is configured with your sequence and a short timeout to add/remove iptables rules.
-- Learn more: https://www.digitalocean.com/community/tutorials/how-to-use-port-knocking-to-hide-ssh-on-ubuntu-servers
- - When to use:
-    - Reduce scan noise on low-traffic admin/C2 ports for small, static client sets.
-    - Environments where adding a light obscurity layer is acceptable and documented.
- - When not to use:
-    - High-availability scenarios where packet loss or NAT behavior may break the sequence.
-    - When you need cryptographic guarantees-prefer SPA or VPN with strong auth.
+### Port Knocking
+A client sends a secret sequence of connection attempts to closed ports; knockd opens the protected port temporarily. Hides services from casual scanners but is not a substitute for strong authentication. For stronger designs, prefer Single Packet Authorization (SPA).
 
 ### DNAT (Destination NAT / port forward)
-- What it is: A firewall/NAT rule that forwards traffic from one destination IP:port to another IP:port before local delivery (often in PREROUTING). Example: Forward public 443 to 127.0.0.1:8443 or to an internal host 10.0.0.5:8080.
-- Reverse proxy vs DNAT: A reverse proxy (like Nginx) terminates TCP/HTTP and can apply TLS/HTTP logic. DNAT just rewrites packet destinations; the original service still handles TLS/HTTP.
-- In Hotbox: DNAT rules are tagged with comments for idempotency and rollback. You’ll be prompted for the destination in [IP:port] form (e.g., 10.0.0.5:8080).
-- Learn more: https://wiki.nftables.org/wiki-nftables/index.php/Network_address_translation
- - When to use:
-    - Simple L3/L4 forwarding to expose an internal or containerized service with minimal overhead.
-    - You don’t need TLS termination, header manipulation, or per-hostname routing.
- - When not to use:
-    - You need HTTPS termination, WAF, caching, or per-SNI routing-use a reverse proxy instead.
-    - Complex multi-tenant routing or zero-trust controls are required.
+Rewrites packet destinations at the firewall (PREROUTING) before local delivery. Simpler than a reverse proxy — no TLS termination or L7 awareness. Hotbox tags rules with comments for idempotency and rollback.
 
-### Port Randomization (reduce noisy scans)
-- What it is: Choosing a non-standard port (e.g., 44321 instead of 443) for a service to reduce attention from opportunistic scanners. This is security-by-obscurity, not a substitute for real controls.
-- Benefits/limits: Can cut down noise and brute-force attempts, but targeted actors will still find services. Always pair with firewalling and strong authentication.
-- In Hotbox: You can opt to randomize certain listener ports. The script ensures the firewall allows the chosen port and shows it in the post-run summary.
-- Learn more: https://en.wikipedia.org/wiki/Security_through_obscurity
- - When to use:
-    - Reduce background scanner noise or separate admin/C2 listeners from common ports.
-    - Lab/testing or ephemeral services where compatibility isn’t critical.
- - When not to use:
-    - You rely on default client expectations (e.g., browsers on 443/80) or compliance mandates standard ports.
-    - Expecting secrecy to provide real security-pair with auth, TLS, and firewalling.
+### Port Randomization
+Choosing a non-standard port reduces noise from opportunistic scanners but provides no real security. Always pair with firewalling and strong authentication.
 
-### LD_PRELOAD-based Hiding (advanced/risky)
-- What it is: Uses the dynamic loader’s LD_PRELOAD to inject a shared library that intercepts libc calls (e.g., readdir, fopen, getproc) to hide files, processes, ports, or network connections from userland tools.
-- Security note: Fragile and detectable; can destabilize the system or brick boot if /etc/ld.so.preload is mis-edited. Modern EDR/defenders look for these tricks. Always have out-of-band recovery.
-- In Hotbox: Provided as an optional, off-by-default feature. If enabled, it compiles a small .so and can add it to /etc/ld.so.preload for selective hiding; rollback removes it and restores configs.
-- Learn more: https://man7.org/linux/man-pages/man8/ld.so.8.html
- - When to use:
-    - Lab/testing or short-lived operations where risk is acceptable and you have console/ILO access.
-    - You’ve taken full backups and can immediately roll back.
- - When not to use:
-    - Production or critical systems; environments with kernel integrity/EDR; where compliance forbids tampering with loaders.
-    - Any scenario without guaranteed out-of-band recovery.
+### LD_PRELOAD-based Hiding
+Injects a shared library via LD_PRELOAD that intercepts libc calls to hide processes, ports, or files from userland tools. Fragile, detectable by modern EDR, and can destabilize the system. Requires `--enable-redteam`. Always have out-of-band recovery before enabling.
 
-### Process Name Obfuscation (best-effort only)
-- What it is: Runs a process under a benign-looking name (symlink/wrapper) and may spoof argv[0] to appear as a harmless system daemon. It doesn’t alter network behavior or true capabilities.
-- Security note: Cosmetic; /proc, logs, or monitoring can reveal the real binary or behavior. Avoid colliding with real system services. Prefer legitimate service names and paths.
-- In Hotbox: A safer alternative to LD_PRELOAD; helps you run your service under a harmless name and optionally set up a matching service unit.
-- Learn more: https://man7.org/linux/man-pages/man5/proc.5.html (see /proc/<pid>/cmdline, comm)
- - When to use:
-    - Reduce casual attention in basic process listings; ephemeral operations where simplicity matters.
-    - Environments without strict EDR or binary integrity controls.
- - When not to use:
-    - Against serious defenders, audited fleets, or when binary signing/attestation is enforced.
-    - If the fake name collides with a real service and could cause confusion or alerts.
+### Process Name Obfuscation
+Runs a process under a benign-looking name by spoofing `argv[0]`. Cosmetic only — `/proc`, logs, and monitoring can reveal the real binary. Requires `--enable-redteam`.
 
-#### Decision matrix (quick compare)
+### Decision matrix
 
-| Technique | TLS termination | L7 awareness | Reliability | Complexity | OPSEC notes |
-|---|---|---|---|---|---|
-| DNAT (port forward) | No | None (L3/L4 only) | High (simple, minimal deps) | Low | Does not hide service fingerprints; upstream banners/handshakes exposed. Pair with firewall/Fail2ban. |
-| Reverse Proxy (Nginx) | Yes | Yes (SNI/Host, headers) | High if configured/tested | Medium | Can blend traffic on 443; logs/headers may leak metadata if not tuned; ensure strict TLS and minimal error pages. |
-| Port Knocking | N/A | N/A | Medium (sequence/NAT/packet loss can flake) | Low-Medium | Hides open port from casual scans; sequences can be observed; prefer SPA for stronger stealth. Document for responders. |
-| Port Randomization | N/A | N/A | High (nothing special to break) | Low | Only obscures; scanners/brute-forcers can still find it. Don’t rely on obscurity-use auth, TLS, firewall rules. |
-| LD_PRELOAD Hiding | N/A | N/A | Low-Medium (fragile, can brick if misused) | Medium-High | High OPSEC risk if detected; loader tampering is noisy to defenders; ensure robust rollback/OOB access. |
-| Process Name Obfuscation | N/A | N/A | High (cosmetic only) | Low | Minimal OPSEC value against real monitoring; avoid name collisions; still use proper auth/TLS/firewalls. |
+| Technique | TLS | L7 | Reliability | Complexity |
+|---|---|---|---|---|
+| DNAT | No | None (L3/L4) | High | Low |
+| Reverse proxy (Nginx) | Yes | Yes | High | Medium |
+| Port knocking | — | — | Medium | Low–Medium |
+| Port randomization | — | — | High | Low |
+| LD_PRELOAD hiding | — | — | Low–Medium | Medium–High |
+| Process name obfuscation | — | — | High (cosmetic) | Low |
 
-</details>
 </details>
 
 <details>
-<summary><strong>Security Notes</strong> - click to expand</summary>
+<summary><strong>Security Notes</strong> — click to expand</summary>
 
 ## Security Notes
 
-- Always review the script before running it on production systems.
-- Backup critical data before applying major changes.
-- The script is designed to be modular; you can customize or disable features as needed.
+- Review the script before running on production systems; dry-run first.
+- Back up critical data before applying major changes.
+- Red-team features (`--enable-redteam`) are provided for authorized engagements and lab use only.
+- LD_PRELOAD tricks can destabilize systems and are detectable by EDR; ensure out-of-band recovery before enabling.
+- Domain fronting and ACME can reveal infrastructure if misconfigured; validate in a lab first.
+- `--preflight-only` validates the environment before any changes; use it as a first step on unfamiliar hosts.
 
-Additional cautions for C2 mode:
-- LD_PRELOAD tricks can destabilize systems; use only if you understand the implications and have out-of-band recovery.
-- Domain fronting and certificate automation (ACME) can reveal infrastructure if misconfigured; test in a lab first.
- 
+</details>
+
+<details>
+<summary><strong>Rollback</strong> — click to expand</summary>
+
+## Rollback
+
+Every successful run generates `hotbox_rollback.sh` in the working directory. Run it as root to undo:
+
+```bash
+sudo ./hotbox_rollback.sh
+```
+
+The rollback script:
+- Restores backed-up config files (`/etc/fstab`, iptables rules, TLS configs)
+- Removes cron jobs added by Hotbox
+- Disables and removes the C2 persistence systemd unit
+- Cleans up knockd config, rsyslog drop-ins, Nginx proxy files
+- Removes the LD_PRELOAD library and `/etc/ld.so.preload` entry
+- Removes tc traffic shaping rules and iptables DNAT rules (identified by Hotbox comments)
+- Resets OUTPUT firewall policy
+
+Rollback does not uninstall packages; manage those separately if needed.
+
+</details>
+
+<details>
+<summary><strong>CI and compatibility</strong> — click to expand</summary>
+
+## CI and compatibility
+
+The CI pipeline runs on every push and pull request:
+
+1. **Lint** — `bash -n` syntax check + ShellCheck (severity=error, SC2086/SC1091/SC2155 excluded)
+2. **Smoke tests** — run on six containers in parallel:
+   - Ubuntu 22.04, Ubuntu 24.04
+   - Debian 12
+   - Fedora 40
+   - Rocky Linux 9
+   - Arch Linux
+
+Each smoke test exercises: `--version`, `--help`, `--c2-persist`, `--dry-run --c2-persist`, `--harden=ssh --dry-run`, `--profile=cis-baseline --preflight-only`, config file sourcing, and `--log-format=json`.
+
 </details>
