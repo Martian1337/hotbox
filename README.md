@@ -1,7 +1,6 @@
 # Hotbox — Linux Server Hardening Script
 
 [![CI](https://github.com/Martian1337/hotbox-test/actions/workflows/ci.yml/badge.svg)](https://github.com/Martian1337/hotbox-test/actions/workflows/ci.yml)
-![Version](https://img.shields.io/badge/version-0.5.0-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 **Hotbox** is a single-file Bash hardening script for Linux servers. It configures firewalls, SSH, fail2ban, auditd, TLS, automated patching, and — optionally — a C2 infrastructure layer for authorized red-team engagements. Everything is controlled through flags, environment variables, or a config file; no build step required.
@@ -38,7 +37,6 @@ See [`hotbox.conf.example`](hotbox.conf.example) for every available variable.
 
 | Flag | Short | Description |
 |---|---|---|
-| `--version` | | Print version string and exit |
 | `--help` | `-h`, `?`, `-?` | Show help text and exit |
 | `--preflight-only` | | Run readiness checks (root, distro, network, disk, port conflicts) and exit; no changes |
 | `--dry-run` | | Print every action that would run, without executing it |
@@ -410,6 +408,6 @@ The CI pipeline runs on every push and pull request:
    - Rocky Linux 9
    - Arch Linux
 
-Each smoke test exercises: `--version`, `--help`, `--c2-persist`, `--dry-run --c2-persist`, `--harden=ssh --dry-run`, `--profile=cis-baseline --preflight-only`, config file sourcing, and `--log-format=json`.
+Each smoke test exercises: `--help`, `--c2-persist`, `--dry-run --c2-persist`, `--harden=ssh --dry-run`, `--profile=cis-baseline --preflight-only`, config file sourcing, and `--log-format=json`.
 
 </details>
