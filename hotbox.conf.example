@@ -29,6 +29,15 @@ ENABLE_BLOCKLISTS="no"
 ENABLE_SPAMHAUS="no"
 ENABLE_ETBLOCKS="no"
 
+# -------- Hardening modules --------
+ENABLE_KERNEL_HARDENING="no"    # sysctl: ASLR, syncookies, rp_filter, dmesg_restrict, etc.
+ENABLE_MAC="no"                 # AppArmor enforcing (Debian/Arch) or SELinux enforcing (RHEL)
+ENABLE_ACCOUNT_HARDENING="no"   # PAM pwquality, PASS_MAX_DAYS=90, pam_faillock deny=5
+ENABLE_AIDE="no"                # AIDE file integrity baseline + weekly cron check
+ENABLE_ROOTKIT_SCANNER="no"     # rkhunter install, signature update, weekly cron scan
+ENABLE_AUTO_UPDATES="no"        # unattended-upgrades (Debian) or dnf-automatic (RHEL)
+ENABLE_LYNIS="no"               # Lynis audit post-run; hardening index logged to /var/log/hotbox-lynis.log
+
 # -------- OpSec (PatchMe / PurgeMe) --------
 ENABLE_PATCHME="no"
 PATCHME_SCHEDULE="0 3 * * 0"   # cron: Sundays 3 AM
