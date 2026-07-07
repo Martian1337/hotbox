@@ -39,6 +39,21 @@ SKIP_OPSEC_PROMPTS=${SKIP_OPSEC_PROMPTS:-0}
 SKIP_PROMPTS=${SKIP_PROMPTS:-0}
 SERVER_MODE=${SERVER_MODE:-}
 
+# New hardening module toggles (set via config file, prompts, or profile)
+ENABLE_KERNEL_HARDENING=${ENABLE_KERNEL_HARDENING:-"no"}
+ENABLE_MAC=${ENABLE_MAC:-"no"}             # AppArmor / SELinux enforcing
+ENABLE_ACCOUNT_HARDENING=${ENABLE_ACCOUNT_HARDENING:-"no"}
+ENABLE_AIDE=${ENABLE_AIDE:-"no"}           # file integrity monitoring
+ENABLE_ROOTKIT_SCANNER=${ENABLE_ROOTKIT_SCANNER:-"no"}
+ENABLE_AUTO_UPDATES=${ENABLE_AUTO_UPDATES:-"no"}  # native unattended-upgrades / dnf-automatic
+ENABLE_LYNIS=${ENABLE_LYNIS:-"no"}
+
+# Audit mode: check current hardening state, no changes
+AUDIT_MODE=${AUDIT_MODE:-0}
+
+# Report file path for --report=FILE
+REPORT_FILE=${REPORT_FILE:-""}
+
 # Gate for the "red team" / offensive-tradecraft features (LD_PRELOAD process
 # hiding, domain fronting, stager hosting, log suppression, process name
 # obfuscation, traffic shaping). Off by default — these features have no
@@ -210,10 +225,8 @@ Modes:
 
 Presets:
   --profile=NAME            Apply a named preset before parsing other flags.
-                            Available: cis-baseline (firewall, SSH hardening,
-                            fail2ban, auditd, /tmp hardening, no C2 features);
-                            web-baseline (firewall, nginx, TLS, fail2ban);
-                            c2-baseline (C2 mode with localhost-only defaults).
+                            Available: cis-baseline, web-baseline, c2-baseline,
+                            aws-baseline, gcp-baseline, docker-host.
                             Combine with --enable-redteam to opt into advanced
                             C2 tradecraft features.
 
@@ -234,6 +247,13 @@ Safety:
                             flag these features are skipped with a warning,
                             even if asked for via prompts or config.
 
+Audit:
+  --audit                   Inspect current hardening state; report PASS/WARN/FAIL
+                            per control without making changes.
+  --report=FILE             Write a JSON audit report to FILE after a run or
+                            --audit pass.
+  --generate-completion     Print a bash/zsh completion script to stdout.
+
 Output:
   --log-format=FORMAT       text (default) or json. JSON emits one object
                             per line: {"ts","level","msg"}.
@@ -249,6 +269,8 @@ Examples:
   sudo ./hotbox.sh --config=/etc/hotbox/hotbox.conf
   sudo ./hotbox.sh -ac --enable-redteam
   sudo ./hotbox.sh --auto --log-format=json
+  sudo ./hotbox.sh --audit
+  sudo ./hotbox.sh --audit --report=/tmp/hotbox-report.json
   SUMMARY_HOST_OVERRIDE=203.0.113.10 sudo ./hotbox.sh --auto
 
 When running with --dry-run or --preflight-only, log messages are tagged
@@ -2771,8 +2793,49 @@ apply_profile() {
       SKIP_PROMPTS=1; SKIP_C2_PROMPTS=1; SKIP_OPSEC_PROMPTS=1
       log "Applied profile: c2-baseline (C2 mode, port $C2_PORT, localhost-only)"
       ;;
+    aws-baseline)
+      SERVER_MODE="${SERVER_MODE:-web}"
+      INSTALL_NGINX="no"; INSTALL_APACHE="no"
+      ENABLE_AUDITD="yes"
+      ENABLE_TMP_HARDEN="yes"
+      ENABLE_KERNEL_HARDENING="yes"
+      ENABLE_ACCOUNT_HARDENING="yes"
+      ENABLE_AUTO_UPDATES="yes"
+      ENABLE_LYNIS="yes"
+      HOTBOX_PROFILE_REQUESTS_HARDEN="ssh"
+      SKIP_PROMPTS=1; SKIP_WEB_PROMPTS=1; SKIP_C2_PROMPTS=1; SKIP_OPSEC_PROMPTS=1
+      log "Applied profile: aws-baseline (kernel hardening, SSH, fail2ban, auditd, /tmp, account hardening, auto-updates, lynis)"
+      ;;
+    gcp-baseline)
+      SERVER_MODE="${SERVER_MODE:-web}"
+      INSTALL_NGINX="no"; INSTALL_APACHE="no"
+      ENABLE_AUDITD="yes"
+      ENABLE_TMP_HARDEN="yes"
+      ENABLE_KERNEL_HARDENING="yes"
+      ENABLE_ACCOUNT_HARDENING="yes"
+      ENABLE_AUTO_UPDATES="yes"
+      ENABLE_LYNIS="yes"
+      HOTBOX_PROFILE_REQUESTS_HARDEN="ssh"
+      SKIP_PROMPTS=1; SKIP_WEB_PROMPTS=1; SKIP_C2_PROMPTS=1; SKIP_OPSEC_PROMPTS=1
+      log "Applied profile: gcp-baseline (kernel hardening, SSH, fail2ban, auditd, /tmp, account hardening, auto-updates, lynis)"
+      ;;
+    docker-host)
+      # Hardening that doesn't break Docker networking.
+      # Deliberately omits ip_forward sysctl and MAC (AppArmor may interfere with container profiles).
+      SERVER_MODE="${SERVER_MODE:-web}"
+      INSTALL_NGINX="no"; INSTALL_APACHE="no"
+      ENABLE_AUDITD="yes"
+      ENABLE_TMP_HARDEN="yes"
+      ENABLE_KERNEL_HARDENING="yes"
+      ENABLE_ACCOUNT_HARDENING="yes"
+      ENABLE_AUTO_UPDATES="yes"
+      HOTBOX_DOCKER_HOST="yes"   # tells kernel hardening to skip ip_forward restriction
+      HOTBOX_PROFILE_REQUESTS_HARDEN="ssh"
+      SKIP_PROMPTS=1; SKIP_WEB_PROMPTS=1; SKIP_C2_PROMPTS=1; SKIP_OPSEC_PROMPTS=1
+      log "Applied profile: docker-host (kernel hardening, SSH, fail2ban, auditd, /tmp, account hardening, auto-updates — Docker-safe)"
+      ;;
     *)
-      error "Unknown profile: $name (use cis-baseline, web-baseline, or c2-baseline)"
+      error "Unknown profile: $name (available: cis-baseline, web-baseline, c2-baseline, aws-baseline, gcp-baseline, docker-host)"
       ;;
   esac
 }
@@ -2787,6 +2850,571 @@ redteam_allowed() {
   fi
   log "[WARN] Feature '$feature' requires --enable-redteam (or HOTBOX_ENABLE_REDTEAM=1); skipping."
   return 1
+}
+
+### New hardening modules ###
+
+setup_kernel_hardening() {
+  [ "${ENABLE_KERNEL_HARDENING:-no}" = "no" ] && return 0
+  log "Applying kernel hardening via sysctl..."
+  local conf="/etc/sysctl.d/99-hotbox.conf"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would write $conf with kernel hardening parameters"
+    return 0
+  fi
+  backup_file "$conf"
+  cat > "$conf" <<'SYSCTL_EOF'
+# Hotbox kernel hardening
+kernel.randomize_va_space = 2
+kernel.dmesg_restrict = 1
+kernel.kptr_restrict = 2
+kernel.sysrq = 0
+fs.protected_hardlinks = 1
+fs.protected_symlinks = 1
+net.ipv4.tcp_syncookies = 1
+net.ipv4.conf.all.rp_filter = 1
+net.ipv4.conf.default.rp_filter = 1
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.default.accept_source_route = 0
+net.ipv4.icmp_echo_ignore_broadcasts = 1
+net.ipv4.icmp_ignore_bogus_error_responses = 1
+net.ipv4.conf.all.log_martians = 1
+net.ipv4.conf.default.log_martians = 1
+SYSCTL_EOF
+  if [ "${IPV6_ENABLED:-yes}" = "yes" ]; then
+    cat >> "$conf" <<'SYSCTL_EOF'
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv6.conf.default.accept_redirects = 0
+net.ipv6.conf.all.accept_source_route = 0
+net.ipv6.conf.default.accept_source_route = 0
+SYSCTL_EOF
+  fi
+  # docker-host profile: do not disable ip_forward (breaks container networking)
+  if [ "${HOTBOX_DOCKER_HOST:-no}" != "yes" ]; then
+    echo "net.ipv4.ip_forward = 0" >> "$conf"
+  fi
+  sysctl -p "$conf" >/dev/null 2>&1 || log "[WARN] sysctl -p reported errors; some params may not apply on this kernel."
+  log "Kernel hardening applied ($conf)."
+}
+
+setup_mac() {
+  [ "${ENABLE_MAC:-no}" = "no" ] && return 0
+  log "Configuring Mandatory Access Control (AppArmor/SELinux)..."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would configure AppArmor (Debian/Arch) or SELinux enforcing (RHEL)"
+    return 0
+  fi
+  case "$PKG_MGR" in
+    apt)
+      install_packages apparmor apparmor-utils
+      if command -v aa-enforce >/dev/null 2>&1; then
+        aa-enforce /etc/apparmor.d/* 2>/dev/null || true
+      fi
+      safe_enable_and_start apparmor
+      log "AppArmor enabled and set to enforce mode."
+      ;;
+    dnf|yum)
+      if [ -f /etc/selinux/config ]; then
+        backup_file /etc/selinux/config
+        sed -i 's/^SELINUX=.*/SELINUX=enforcing/' /etc/selinux/config
+        local _cur
+        _cur=$(getenforce 2>/dev/null || echo "unknown")
+        if [ "$_cur" = "Permissive" ]; then
+          setenforce 1 2>/dev/null || log "[WARN] setenforce 1 failed; enforcing will take effect after reboot."
+        fi
+        log "SELinux set to enforcing (full effect after reboot if was Disabled)."
+      else
+        log "[WARN] /etc/selinux/config not found; skipping SELinux config."
+      fi
+      ;;
+    pacman)
+      install_packages apparmor
+      safe_enable_and_start apparmor
+      log "AppArmor installed. Add 'apparmor=1 security=apparmor' to kernel params in GRUB to fully activate."
+      ;;
+    *)
+      log "[WARN] MAC (AppArmor/SELinux) setup not supported on this package manager."
+      ;;
+  esac
+}
+
+setup_account_hardening() {
+  [ "${ENABLE_ACCOUNT_HARDENING:-no}" = "no" ] && return 0
+  log "Applying user account hardening..."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would configure PAM password quality, login.defs aging, and account lockout"
+    return 0
+  fi
+  case "$PKG_MGR" in
+    apt)   install_packages libpam-pwquality ;;
+    dnf|yum) install_packages libpwquality pam ;;
+    pacman)  install_packages pam ;;
+  esac
+  local pwq_conf="/etc/security/pwquality.conf"
+  if [ -f "$pwq_conf" ]; then
+    backup_file "$pwq_conf"
+    local _pwq_param
+    _pwq_param() {
+      local key="$1" val="$2"
+      if grep -qE "^[# ]*${key}" "$pwq_conf"; then
+        sed -i -E "s|^[# ]*${key}.*|${key} = ${val}|" "$pwq_conf"
+      else
+        echo "${key} = ${val}" >> "$pwq_conf"
+      fi
+    }
+    _pwq_param minlen 12
+    _pwq_param dcredit -1
+    _pwq_param ucredit -1
+    _pwq_param ocredit -1
+    _pwq_param lcredit -1
+    _pwq_param maxrepeat 3
+    log "Password quality configured ($pwq_conf)."
+  fi
+  local login_defs="/etc/login.defs"
+  if [ -f "$login_defs" ]; then
+    backup_file "$login_defs"
+    local _ld_param
+    _ld_param() {
+      local key="$1" val="$2"
+      if grep -qE "^${key}[[:space:]]" "$login_defs"; then
+        sed -i -E "s|^${key}[[:space:]].*|${key}\t${val}|" "$login_defs"
+      else
+        printf '%s\t%s\n' "$key" "$val" >> "$login_defs"
+      fi
+    }
+    _ld_param PASS_MAX_DAYS 90
+    _ld_param PASS_MIN_DAYS 1
+    _ld_param PASS_WARN_AGE 7
+    log "Password aging configured ($login_defs)."
+  fi
+  # Account lockout: modern pam_faillock (RHEL8+/Ubuntu 22+) or fallback authconfig
+  if command -v authselect >/dev/null 2>&1; then
+    authselect enable-feature with-faillock 2>/dev/null || true
+    local faillock_conf="/etc/security/faillock.conf"
+    [ -f "$faillock_conf" ] && backup_file "$faillock_conf"
+    grep -qE "^deny" "$faillock_conf" 2>/dev/null || echo "deny = 5" >> "$faillock_conf"
+    grep -qE "^unlock_time" "$faillock_conf" 2>/dev/null || echo "unlock_time = 900" >> "$faillock_conf"
+    log "Account lockout configured via pam_faillock (deny=5, unlock_time=900s)."
+  elif command -v authconfig >/dev/null 2>&1; then
+    authconfig --enablefaillock --faillockargs="deny=5 unlock_time=900" --update 2>/dev/null || \
+      log "[WARN] authconfig failed; configure pam_faillock manually if needed."
+  fi
+  log "Account hardening complete."
+}
+
+setup_aide() {
+  [ "${ENABLE_AIDE:-no}" = "no" ] && return 0
+  log "Setting up AIDE file integrity monitoring..."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would install AIDE, initialize baseline database, schedule weekly check"
+    return 0
+  fi
+  case "$PKG_MGR" in
+    apt)     install_packages aide aide-common ;;
+    dnf|yum) install_packages aide ;;
+    pacman)  install_packages aide ;;
+    *)       log "[WARN] AIDE install not supported on this package manager."; return 0 ;;
+  esac
+  if ! command -v aide >/dev/null 2>&1; then
+    log "[WARN] AIDE not found after install attempt; skipping."
+    return 0
+  fi
+  log "Initializing AIDE database (this may take a few minutes on first run)..."
+  if command -v aideinit >/dev/null 2>&1; then
+    aideinit --yes 2>/dev/null || aide --init 2>/dev/null || log "[WARN] AIDE init failed."
+    [ -f /var/lib/aide/aide.db.new ] && mv /var/lib/aide/aide.db.new /var/lib/aide/aide.db || true
+    [ -f /var/lib/aide/aide.db.new.gz ] && mv /var/lib/aide/aide.db.new.gz /var/lib/aide/aide.db.gz || true
+  else
+    aide --init 2>/dev/null || log "[WARN] AIDE init failed."
+    [ -f /var/lib/aide/aide.db.new ] && mv /var/lib/aide/aide.db.new /var/lib/aide/aide.db || true
+  fi
+  local aide_cron="/etc/cron.weekly/hotbox-aide"
+  cat > "$aide_cron" <<'AIDE_EOF'
+#!/bin/bash
+# AIDE weekly integrity check (added by Hotbox)
+/usr/bin/aide --check 2>&1 | mail -s "AIDE integrity report $(hostname)" root 2>/dev/null || \
+  /usr/bin/aide --check > /var/log/aide-check.log 2>&1 || true
+AIDE_EOF
+  chmod 0750 "$aide_cron"
+  log "AIDE initialized and weekly check scheduled ($aide_cron)."
+}
+
+setup_rootkit_scanner() {
+  [ "${ENABLE_ROOTKIT_SCANNER:-no}" = "no" ] && return 0
+  log "Setting up rootkit scanner (rkhunter)..."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would install rkhunter, update signatures, and schedule weekly scan"
+    return 0
+  fi
+  case "$PKG_MGR" in
+    apt)     install_packages rkhunter ;;
+    dnf|yum) install_packages rkhunter ;;
+    pacman)  install_packages rkhunter ;;
+    *)       log "[WARN] rkhunter install not supported on this package manager."; return 0 ;;
+  esac
+  if ! command -v rkhunter >/dev/null 2>&1; then
+    log "[WARN] rkhunter not found after install attempt; skipping."
+    return 0
+  fi
+  rkhunter --update 2>/dev/null || log "[WARN] rkhunter --update failed (check network)."
+  rkhunter --propupd 2>/dev/null || log "[WARN] rkhunter --propupd failed."
+  local rk_cron="/etc/cron.weekly/hotbox-rkhunter"
+  cat > "$rk_cron" <<'RK_EOF'
+#!/bin/bash
+# rkhunter weekly scan (added by Hotbox)
+/usr/bin/rkhunter --cronjob --report-warnings-only 2>&1 | \
+  mail -s "rkhunter report $(hostname)" root 2>/dev/null || \
+  /usr/bin/rkhunter --cronjob --report-warnings-only > /var/log/rkhunter-weekly.log 2>&1 || true
+RK_EOF
+  chmod 0750 "$rk_cron"
+  log "rkhunter installed and weekly scan scheduled ($rk_cron)."
+}
+
+setup_auto_updates() {
+  [ "${ENABLE_AUTO_UPDATES:-no}" = "no" ] && return 0
+  log "Configuring native automatic security updates..."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would configure unattended-upgrades (Debian/Ubuntu) or dnf-automatic (RHEL/Fedora)"
+    return 0
+  fi
+  case "$PKG_MGR" in
+    apt)
+      install_packages unattended-upgrades apt-listchanges
+      local uu_conf="/etc/apt/apt.conf.d/20auto-upgrades"
+      backup_file "$uu_conf"
+      cat > "$uu_conf" <<'APT_EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
+APT_EOF
+      local uu_main="/etc/apt/apt.conf.d/50unattended-upgrades"
+      if [ -f "$uu_main" ]; then
+        backup_file "$uu_main"
+        # Ensure security origin is uncommented
+        sed -i 's|^//[[:space:]]*"\${distro_id}:\${distro_codename}-security"|\t"\${distro_id}:\${distro_codename}-security"|' "$uu_main" || true
+      fi
+      safe_enable_and_start unattended-upgrades
+      log "unattended-upgrades enabled for security updates."
+      ;;
+    dnf|yum)
+      install_packages dnf-automatic 2>/dev/null || install_packages yum-cron 2>/dev/null || true
+      local dnf_auto="/etc/dnf/automatic.conf"
+      if [ -f "$dnf_auto" ]; then
+        backup_file "$dnf_auto"
+        sed -i 's/^apply_updates = .*/apply_updates = yes/' "$dnf_auto" || true
+        sed -i 's/^upgrade_type = .*/upgrade_type = security/' "$dnf_auto" || true
+        safe_enable_and_start dnf-automatic.timer 2>/dev/null || safe_enable_and_start dnf-automatic || true
+        log "dnf-automatic enabled for security updates."
+      else
+        log "[WARN] /etc/dnf/automatic.conf not found; auto-updates may need manual config."
+      fi
+      ;;
+    pacman)
+      log "[INFO] Native auto-updates not well-supported on Arch; install a helper like systemd timers with pacman -Syu."
+      ;;
+    *)
+      log "[WARN] Auto-updates setup not supported on this package manager."
+      ;;
+  esac
+}
+
+setup_lynis() {
+  [ "${ENABLE_LYNIS:-no}" = "no" ] && return 0
+  log "Running Lynis security audit..."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would install lynis and run 'lynis audit system --quiet'"
+    return 0
+  fi
+  case "$PKG_MGR" in
+    apt)     install_packages lynis ;;
+    dnf|yum) install_packages lynis 2>/dev/null || log "[WARN] lynis not in default repos; install manually from https://cisofy.com/lynis/." ;;
+    pacman)  install_packages lynis ;;
+    *)       log "[WARN] Lynis not installed automatically on this package manager." ;;
+  esac
+  if ! command -v lynis >/dev/null 2>&1; then
+    log "[WARN] lynis not found after install attempt; skipping."
+    return 0
+  fi
+  log "Running Lynis audit (this may take 1-2 minutes)..."
+  local lynis_log="/var/log/hotbox-lynis.log"
+  lynis audit system --quiet --logfile "$lynis_log" 2>/dev/null || true
+  local score
+  score=$(grep "Hardening index" "$lynis_log" 2>/dev/null | awk '{print $NF}' || echo "n/a")
+  log "Lynis hardening index: ${score}. Full report at $lynis_log"
+}
+
+run_audit() {
+  echo ""
+  echo "=== Hotbox Security Audit ==="
+  echo ""
+
+  # Accumulate results for JSON report
+  local _results=()
+  local pass=0 warn=0 fail=0
+
+  _apass() {
+    local cat="$1" msg="$2"
+    echo "  [PASS] $msg"
+    _results+=("$(printf '{"category":"%s","result":"PASS","msg":"%s"}' "$cat" "$(_json_escape "$msg")")")
+    pass=$((pass+1))
+  }
+  _awarn() {
+    local cat="$1" msg="$2"
+    echo "  [WARN] $msg"
+    _results+=("$(printf '{"category":"%s","result":"WARN","msg":"%s"}' "$cat" "$(_json_escape "$msg")")")
+    warn=$((warn+1))
+  }
+  _afail() {
+    local cat="$1" msg="$2"
+    echo "  [FAIL] $msg"
+    _results+=("$(printf '{"category":"%s","result":"FAIL","msg":"%s"}' "$cat" "$(_json_escape "$msg")")")
+    fail=$((fail+1))
+  }
+
+  echo "[ Firewall ]"
+  if command -v iptables >/dev/null 2>&1; then
+    local _rules
+    _rules=$(iptables -L INPUT 2>/dev/null | wc -l)
+    if [ "$_rules" -gt 3 ]; then
+      _apass firewall "iptables has active INPUT rules"
+    else
+      _awarn firewall "iptables INPUT chain appears empty or default-only"
+    fi
+  elif command -v ufw >/dev/null 2>&1; then
+    if ufw status 2>/dev/null | grep -q "active"; then
+      _apass firewall "UFW is active"
+    else
+      _afail firewall "UFW is installed but not active"
+    fi
+  else
+    _afail firewall "No firewall (iptables or ufw) detected"
+  fi
+
+  echo ""
+  echo "[ fail2ban ]"
+  if command -v fail2ban-client >/dev/null 2>&1; then
+    if fail2ban-client status >/dev/null 2>&1; then
+      _apass fail2ban "fail2ban is running"
+    else
+      _awarn fail2ban "fail2ban is installed but not running"
+    fi
+  else
+    _afail fail2ban "fail2ban is not installed"
+  fi
+
+  echo ""
+  echo "[ SSH ]"
+  local sshd_conf="/etc/ssh/sshd_config"
+  if [ -f "$sshd_conf" ]; then
+    if grep -qiE "^PasswordAuthentication[[:space:]]+no" "$sshd_conf"; then
+      _apass ssh "PasswordAuthentication disabled"
+    else
+      _afail ssh "PasswordAuthentication is not explicitly disabled"
+    fi
+    if grep -qiE "^PermitRootLogin[[:space:]]+(no|prohibit-password|without-password)" "$sshd_conf"; then
+      _apass ssh "PermitRootLogin restricted"
+    else
+      _awarn ssh "PermitRootLogin is not restricted"
+    fi
+  else
+    _awarn ssh "sshd_config not found at $sshd_conf"
+  fi
+
+  echo ""
+  echo "[ Kernel hardening ]"
+  local _sc
+  _sc() {
+    local key="$1" expected="$2"
+    local val
+    val=$(sysctl -n "$key" 2>/dev/null || echo "")
+    if [ "$val" = "$expected" ]; then
+      _apass kernel "$key = $expected"
+    else
+      _afail kernel "$key = ${val:-not set} (expected $expected)"
+    fi
+  }
+  _sc kernel.randomize_va_space 2
+  _sc net.ipv4.tcp_syncookies 1
+  _sc net.ipv4.conf.all.rp_filter 1
+  _sc net.ipv4.conf.all.accept_redirects 0
+  _sc kernel.dmesg_restrict 1
+  _sc fs.protected_hardlinks 1
+  _sc fs.protected_symlinks 1
+
+  echo ""
+  echo "[ Mandatory Access Control ]"
+  if command -v getenforce >/dev/null 2>&1; then
+    local _sel
+    _sel=$(getenforce 2>/dev/null || echo "unknown")
+    case "$_sel" in
+      Enforcing) _apass mac "SELinux: Enforcing" ;;
+      Permissive) _awarn mac "SELinux: Permissive (not enforcing)" ;;
+      *) _afail mac "SELinux: Disabled or unavailable" ;;
+    esac
+  elif command -v aa-status >/dev/null 2>&1; then
+    if aa-status --enabled 2>/dev/null; then
+      _apass mac "AppArmor: enabled"
+    else
+      _awarn mac "AppArmor installed but not enabled"
+    fi
+  else
+    _awarn mac "Neither SELinux nor AppArmor detected"
+  fi
+
+  echo ""
+  echo "[ auditd ]"
+  if command -v auditctl >/dev/null 2>&1; then
+    if systemctl is-active auditd >/dev/null 2>&1 || \
+       { command -v service >/dev/null 2>&1 && service auditd status >/dev/null 2>&1; }; then
+      _apass auditd "auditd is running"
+    else
+      _awarn auditd "auditd is installed but not running"
+    fi
+  else
+    _awarn auditd "auditd is not installed"
+  fi
+
+  echo ""
+  echo "[ /tmp hardening ]"
+  if mount | grep -E " on /tmp " | grep -q "noexec"; then
+    _apass tmp "/tmp mounted with noexec"
+  else
+    _awarn tmp "/tmp is not mounted with noexec"
+  fi
+
+  echo ""
+  echo "[ Account hardening ]"
+  if [ -f /etc/security/pwquality.conf ] && grep -qE "^minlen" /etc/security/pwquality.conf 2>/dev/null; then
+    _apass accounts "PAM password quality (pwquality) configured"
+  else
+    _awarn accounts "PAM password quality not configured (/etc/security/pwquality.conf)"
+  fi
+  if [ -f /etc/login.defs ] && grep -qE "^PASS_MAX_DAYS[[:space:]]+[0-9]" /etc/login.defs 2>/dev/null; then
+    local _maxdays
+    _maxdays=$(awk '/^PASS_MAX_DAYS/{print $2}' /etc/login.defs)
+    if [ "${_maxdays:-9999}" -le 90 ]; then
+      _apass accounts "PASS_MAX_DAYS = $_maxdays"
+    else
+      _awarn accounts "PASS_MAX_DAYS = $_maxdays (recommend <= 90)"
+    fi
+  else
+    _awarn accounts "PASS_MAX_DAYS not configured in /etc/login.defs"
+  fi
+
+  echo ""
+  echo "[ File integrity (AIDE) ]"
+  if command -v aide >/dev/null 2>&1; then
+    if [ -f /var/lib/aide/aide.db ] || [ -f /var/lib/aide/aide.db.gz ]; then
+      _apass aide "AIDE installed and database exists"
+    else
+      _awarn aide "AIDE installed but database not initialized (run: aide --init)"
+    fi
+  else
+    _awarn aide "AIDE is not installed"
+  fi
+
+  echo ""
+  echo "[ Rootkit scanner ]"
+  if command -v rkhunter >/dev/null 2>&1; then
+    _apass rootkit "rkhunter is installed"
+  else
+    _awarn rootkit "rkhunter is not installed"
+  fi
+
+  echo ""
+  echo "[ Automatic updates ]"
+  if [ -f /etc/apt/apt.conf.d/20auto-upgrades ] && \
+     grep -q 'Unattended-Upgrade.*1' /etc/apt/apt.conf.d/20auto-upgrades 2>/dev/null; then
+    _apass updates "unattended-upgrades configured"
+  elif systemctl is-enabled dnf-automatic.timer >/dev/null 2>&1; then
+    _apass updates "dnf-automatic timer is enabled"
+  else
+    _awarn updates "No native auto-update mechanism detected"
+  fi
+
+  echo ""
+  echo "[ Lynis ]"
+  if command -v lynis >/dev/null 2>&1; then
+    local _lynis_log="/var/log/hotbox-lynis.log"
+    if [ -f "$_lynis_log" ]; then
+      local _score
+      _score=$(grep "Hardening index" "$_lynis_log" 2>/dev/null | awk '{print $NF}' || echo "n/a")
+      _apass lynis "Lynis hardening index: $_score"
+    else
+      _awarn lynis "lynis installed but no Hotbox scan found (run with ENABLE_LYNIS=yes or --audit after a run)"
+    fi
+  else
+    _awarn lynis "lynis not installed"
+  fi
+
+  echo ""
+  echo "=== Summary: PASS=$pass  WARN=$warn  FAIL=$fail ==="
+  echo ""
+
+  if [ -n "${REPORT_FILE:-}" ]; then
+    _write_json_report "$pass" "$warn" "$fail" "${_results[@]}"
+  fi
+}
+
+_write_json_report() {
+  local pass="$1" warn="$2" fail="$3"
+  shift 3
+  local ts
+  ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+  local out="$REPORT_FILE"
+  {
+    printf '{\n'
+    printf '  "generated": "%s",\n' "$ts"
+    printf '  "summary": {"pass": %d, "warn": %d, "fail": %d},\n' "$pass" "$warn" "$fail"
+    printf '  "findings": [\n'
+    local first=1
+    for item in "$@"; do
+      [ "$first" -eq 0 ] && printf ',\n'
+      printf '    %s' "$item"
+      first=0
+    done
+    printf '\n  ]\n}\n'
+  } > "$out"
+  log "JSON report written to $out"
+}
+
+generate_completion() {
+  cat <<'COMPLETION_EOF'
+# Hotbox bash/zsh completion
+# Source this file or install to /etc/bash_completion.d/hotbox
+_hotbox_complete() {
+  local cur prev
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  prev="${COMP_WORDS[COMP_CWORD-1]}"
+  local flags="--auto --dry-run --preflight-only --audit --harden --harden=ssh --harden=web --harden=both --profile= --config= --log-format= --report= --enable-redteam --generate-completion --help -a -ac -aw -nginx -apache -both -opsec -sg -h"
+  local profiles="cis-baseline web-baseline c2-baseline aws-baseline gcp-baseline docker-host"
+  local log_formats="text json"
+  case "$prev" in
+    --profile=*|--profile)
+      COMPREPLY=($(compgen -W "$profiles" -- "$cur")); return 0 ;;
+    --log-format=*|--log-format)
+      COMPREPLY=($(compgen -W "$log_formats" -- "$cur")); return 0 ;;
+    --config=*|--report=*)
+      COMPREPLY=($(compgen -f -- "$cur")); return 0 ;;
+  esac
+  case "$cur" in
+    --profile=*)
+      COMPREPLY=($(compgen -W "$(echo "$profiles" | tr ' ' '\n' | sed 's/^/--profile=/')" -- "$cur")); return 0 ;;
+    --log-format=*)
+      COMPREPLY=($(compgen -W "$(echo "$log_formats" | tr ' ' '\n' | sed 's/^/--log-format=/')" -- "$cur")); return 0 ;;
+  esac
+  COMPREPLY=($(compgen -W "$flags" -- "$cur"))
+}
+if [[ -n "${ZSH_VERSION:-}" ]]; then
+  autoload -U +X bashcompinit && bashcompinit
+fi
+complete -F _hotbox_complete hotbox
+complete -F _hotbox_complete hotbox.sh
+COMPLETION_EOF
 }
 
 main() {
@@ -2825,6 +3453,9 @@ main() {
                       esac ;;
       --profile=*)    PROFILE_NAME="${_i#*=}" ;;
       --enable-redteam) ENABLE_REDTEAM=1 ;;
+      --audit) AUDIT_MODE=1 ;;
+      --report=*) REPORT_FILE="${_i#*=}" ;;
+      --generate-completion) generate_completion; exit 0 ;;
       -h|--help|\?|\-\?) print_help; exit 0 ;;
       *) _filtered+=("$_i") ;;
     esac
@@ -2892,6 +3523,12 @@ main() {
   # Skip network check for opsec-only and harden-only runs to avoid unnecessary requirement
   if [ "$OPSEC_ONLY" -eq 0 ] && [ "$HARDEN_ONLY" -eq 0 ]; then
     check_network
+  fi
+
+  # Audit mode: inspect current state, no changes
+  if [ "$AUDIT_MODE" -eq 1 ]; then
+    run_audit
+    exit 0
   fi
 
   # Reconcile auto flags into mode and defaults
@@ -3155,6 +3792,14 @@ main() {
         echo "PurgeMe will run at: $PURGEME_SCHEDULE"
       fi
     fi
+    # New hardening module prompts
+    ENABLE_KERNEL_HARDENING=$(prompt_yesno "Apply kernel hardening (sysctl hardening)? (yes/no)" "$ENABLE_KERNEL_HARDENING")
+    ENABLE_MAC=$(prompt_yesno "Enable Mandatory Access Control (AppArmor/SELinux enforcing)? (yes/no)" "$ENABLE_MAC")
+    ENABLE_ACCOUNT_HARDENING=$(prompt_yesno "Apply account hardening (password policy, aging, lockout)? (yes/no)" "$ENABLE_ACCOUNT_HARDENING")
+    ENABLE_AIDE=$(prompt_yesno "Install AIDE file integrity monitoring? (yes/no)" "$ENABLE_AIDE")
+    ENABLE_ROOTKIT_SCANNER=$(prompt_yesno "Install rkhunter rootkit scanner? (yes/no)" "$ENABLE_ROOTKIT_SCANNER")
+    ENABLE_AUTO_UPDATES=$(prompt_yesno "Configure native automatic security updates? (yes/no)" "$ENABLE_AUTO_UPDATES")
+    ENABLE_LYNIS=$(prompt_yesno "Run Lynis security audit after setup? (yes/no)" "$ENABLE_LYNIS")
   else
     # Non-interactive: ensure sane defaults already set, nothing to prompt
     :
@@ -3239,6 +3884,12 @@ main() {
     setup_auditd
     harden_tmp
     apply_ip_blocklists
+    setup_kernel_hardening
+    setup_mac
+    setup_account_hardening
+    setup_aide
+    setup_rootkit_scanner
+    setup_auto_updates
   else
     log "Skipping global configuration steps (-sg)."
   fi
@@ -3247,6 +3898,9 @@ main() {
   if [ "$ENABLE_PATCHME" = "yes" ] || [ "$ENABLE_PURGEME" = "yes" ]; then
     setup_patchme_purgeme
   fi
+
+  # Lynis runs last — it audits the final state after all hardening
+  setup_lynis
 
   # Egress filtering MUST be the last firewall change. It locks OUTPUT to
   # DROP with only DNS/loopback/established allowed, which kills package
@@ -3258,8 +3912,12 @@ main() {
   fi
 
   log "Hotbox hardening complete."
-    summarize_services_ports
+  summarize_services_ports
   echo "If you need to rollback changes, run: sudo bash ./hotbox_rollback.sh"
+
+  if [ -n "${REPORT_FILE:-}" ]; then
+    AUDIT_MODE=1 run_audit
+  fi
 }
 
 # Call main with args

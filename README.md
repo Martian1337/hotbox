@@ -3,7 +3,7 @@
 [![CI](https://github.com/Martian1337/hotbox-test/actions/workflows/ci.yml/badge.svg)](https://github.com/Martian1337/hotbox-test/actions/workflows/ci.yml)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-**Hotbox** is a single-file Bash hardening script for Linux servers. It configures firewalls, SSH, fail2ban, auditd, TLS, automated patching, and — optionally — a C2 infrastructure layer for authorized red-team engagements. Everything is controlled through flags, environment variables, or a config file; no build step required.
+**Hotbox** is a single-file Bash hardening script for Linux servers. It configures firewalls, SSH hardening, fail2ban, auditd, kernel sysctl hardening, AppArmor/SELinux, account policies, file integrity monitoring, rootkit scanning, automatic security updates, and — optionally — a C2 infrastructure layer for authorized red-team engagements. Everything is controlled through flags, environment variables, or a config file; no build step required.
 
 Tested on: Ubuntu 22.04/24.04 · Debian 12 · Fedora 40 · Rocky Linux 9 · Arch Linux
 
@@ -44,6 +44,9 @@ See [`hotbox.conf.example`](hotbox.conf.example) for every available variable.
 | `--config=FILE` | | Source a shell config file before parsing flags; sets variable defaults that flags still override |
 | `--log-format=FORMAT` | | `text` (default) or `json` — JSON emits one `{"ts","level","msg"}` object per line |
 | `--enable-redteam` | | Opt-in to advanced offensive-tradecraft features (see [Red-team features](#red-team-features)) |
+| `--audit` | | Inspect current hardening state; print PASS/WARN/FAIL per control without making changes |
+| `--report=FILE` | | Write a JSON audit report to FILE (usable after `--audit` or any run) |
+| `--generate-completion` | | Print a bash/zsh tab-completion script to stdout |
 | `--auto` | `-a` | Non-interactive: mode=both, install nginx+apache, use all defaults |
 | `-aw` | | Skip web prompts (combine with `-nginx`, `-apache`, or `-both`) |
 | `-ac` | | Skip C2 prompts; use all C2 defaults |
@@ -59,6 +62,13 @@ Environment overrides (all are also accepted in a `--config` file):
 | `SSH_ALLOWED_IP` | `127.0.0.1` | CIDR or IP that may reach SSH |
 | `FIREWALL_BACKEND` | `iptables` | `iptables` or `ufw` |
 | `IPV6_ENABLED` | `yes` | Apply IPv6 firewall rules |
+| `ENABLE_KERNEL_HARDENING` | `no` | sysctl hardening (ASLR, syncookies, rp_filter, dmesg_restrict, …) |
+| `ENABLE_MAC` | `no` | AppArmor enforcing (Debian/Arch) or SELinux enforcing (RHEL) |
+| `ENABLE_ACCOUNT_HARDENING` | `no` | PAM password quality, aging (90-day max), lockout (deny=5) |
+| `ENABLE_AIDE` | `no` | AIDE file integrity baseline + weekly cron check |
+| `ENABLE_ROOTKIT_SCANNER` | `no` | rkhunter install, signature update, weekly cron scan |
+| `ENABLE_AUTO_UPDATES` | `no` | unattended-upgrades (Debian) or dnf-automatic (RHEL) |
+| `ENABLE_LYNIS` | `no` | Run Lynis audit post-setup; hardening index at `/var/log/hotbox-lynis.log` |
 | `C2_PORT` | `4444` | C2 listener port |
 | `C2_LOCALONLY` | `no` | Bind C2 to localhost only |
 | `FAIL2BAN_BANTIME` | `3600` | Seconds to ban an offending IP |
@@ -72,9 +82,12 @@ Environment overrides (all are also accepted in a `--config` file):
 
 | Profile | Mode | What it enables |
 |---|---|---|
-| `cis-baseline` | web/none | iptables firewall, fail2ban, SSH hardening, auditd, `/tmp` hardening, PatchMe |
-| `web-baseline` | web | iptables firewall, Nginx, strong TLS, fail2ban, `/tmp` hardening, PatchMe, SSH + web hardening |
+| `cis-baseline` | web/none | iptables, fail2ban, SSH hardening, auditd, `/tmp` hardening, PatchMe |
+| `web-baseline` | web | iptables, Nginx, strong TLS, fail2ban, `/tmp` hardening, PatchMe, SSH + web hardening |
 | `c2-baseline` | c2 | C2 mode on port 4444, localhost-only binding |
+| `aws-baseline` | web/none | Kernel hardening, SSH, fail2ban, auditd, `/tmp`, account hardening, auto-updates, Lynis |
+| `gcp-baseline` | web/none | Kernel hardening, SSH, fail2ban, auditd, `/tmp`, account hardening, auto-updates, Lynis |
+| `docker-host` | web/none | Kernel hardening (Docker-safe, no `ip_forward=0`), SSH, fail2ban, auditd, `/tmp`, account hardening, auto-updates |
 
 Profiles set defaults; subsequent flags and `--config` values still override.
 
@@ -94,62 +107,6 @@ The following features require `--enable-redteam` (or `HOTBOX_ENABLE_REDTEAM=1`)
 These exist for authorized red-team engagements and lab testing only.
 
 ---
-
-## Quickstart
-
-```bash
-# Install hotbox into /usr/local/sbin/hotbox
-curl -fsSL https://raw.githubusercontent.com/Martian1337/hotbox-test/main/install.sh | sudo bash
-
-# Validate environment without making any changes
-sudo hotbox --preflight-only
-
-# Dry-run a known-safe baseline so you can see exactly what would change
-sudo hotbox --profile=cis-baseline --dry-run
-
-# Apply the baseline for real
-sudo hotbox --profile=cis-baseline
-```
-
-For reproducible / non-interactive runs (CI, Ansible, Terraform), point Hotbox
-at a config file:
-
-```bash
-sudo hotbox --config=/etc/hotbox/hotbox.conf
-```
-
-See [`hotbox.conf.example`](hotbox.conf.example) for the complete schema.
-
-## Profiles
-
-`--profile=NAME` applies a named bundle of settings, replacing the need to
-walk through prompts. Combine with `--dry-run` to preview.
-
-| Profile | Mode | What it enables |
-|---|---|---|
-| `cis-baseline` | web/none | iptables firewall, fail2ban, SSH hardening, auditd, `/tmp` hardening, PatchMe |
-| `web-baseline` | web | iptables firewall, nginx, strong TLS, fail2ban, `/tmp` hardening, PatchMe, SSH + web hardening |
-| `c2-baseline`  | c2  | C2 mode on port 4444, localhost-only |
-
-Profiles set defaults; subsequent flags on the same command line still
-override.
-
-## Red-team features
-
-The following features are **opt-in via `--enable-redteam`** (or
-`HOTBOX_ENABLE_REDTEAM=1`). Without that flag they are skipped with a
-warning even if requested via prompt or config file.
-
-- `C2_LD_PRELOAD_HIDE` — LD_PRELOAD-based process hiding
-- `C2_DOMAIN_FRONTING` — Nginx SNI-based domain fronting on 443
-- `C2_STAGER_HOSTING` — HTTP endpoint serving a payload file
-- `C2_OBFUSCATE_PROCESS` — best-effort process name rewrite via `/proc/self/comm`
-- `C2_TRAFFIC_SHAPING` — tc-based bandwidth throttling
-- `C2_SUPPRESS_LOGS` — rsyslog drop-in that silences messages mentioning the C2 port
-
-These exist for authorized red-team engagements and lab testing. The gate
-flag exists so a sysadmin using Hotbox to harden a production server can't
-accidentally invoke them.
 
 <details>
 <summary><strong>Features</strong> — click to expand</summary>
@@ -193,6 +150,48 @@ accidentally invoke them.
 - **PatchMe:** unattended system upgrades + reboot on a cron schedule.
 - **PurgeMe:** log rotation / cleanup on a cron schedule.
 - Guided prompts walk through frequency; no cron syntax required.
+
+### Kernel Hardening
+- `/etc/sysctl.d/99-hotbox.conf` drop-in with ASLR (`randomize_va_space=2`), `tcp_syncookies`, `rp_filter`, `dmesg_restrict`, `kptr_restrict`, protected hardlinks/symlinks, no ICMP redirects, martian packet logging.
+- IPv6 redirect restrictions applied when IPv6 is enabled.
+- `docker-host` profile skips `ip_forward=0` to preserve container networking.
+
+### Mandatory Access Control
+- **Debian/Ubuntu/Arch**: installs AppArmor, runs `aa-enforce` on all loaded profiles.
+- **RHEL/Fedora/Rocky**: sets `SELINUX=enforcing` in `/etc/selinux/config`; calls `setenforce 1` for immediate effect without a reboot.
+
+### Account Hardening
+- PAM `pwquality`: minlen=12, requires digits/uppercase/lowercase/special, maxrepeat=3.
+- `/etc/login.defs`: `PASS_MAX_DAYS=90`, `PASS_MIN_DAYS=1`, `PASS_WARN_AGE=7`.
+- Account lockout via `pam_faillock` (deny=5, unlock_time=900s) using `authselect` on RHEL or `authconfig` on older systems.
+
+### File Integrity Monitoring (AIDE)
+- Installs AIDE, initializes a baseline database (a full filesystem scan).
+- Schedules a weekly integrity check in `/etc/cron.weekly/hotbox-aide` that mails the diff to root.
+
+### Rootkit Scanner (rkhunter)
+- Installs rkhunter, updates signatures and file property database.
+- Weekly scan scheduled in `/etc/cron.weekly/hotbox-rkhunter`; findings mailed to root.
+
+### Automatic Security Updates
+- **Debian/Ubuntu**: installs `unattended-upgrades`, writes `/etc/apt/apt.conf.d/20auto-upgrades` to enable daily security patches and 7-day autocleaning.
+- **RHEL/Fedora**: installs `dnf-automatic`, sets `upgrade_type=security` and `apply_updates=yes`, enables `dnf-automatic.timer`.
+
+### Lynis Audit
+- Installs Lynis, runs `lynis audit system --quiet` after all hardening steps.
+- Hardening index logged to `/var/log/hotbox-lynis.log` and printed in the run summary.
+
+### Audit Mode (`--audit`)
+- Read-only inspection of current system hardening state.
+- Reports PASS/WARN/FAIL for: firewall, fail2ban, SSH config, seven kernel sysctl values, AppArmor/SELinux state, auditd, `/tmp` noexec, PAM password quality, PASS_MAX_DAYS, AIDE database, rkhunter, auto-updates, Lynis index.
+- Combine with `--report=FILE` to write a structured JSON report.
+
+### Shell Completion
+```bash
+sudo hotbox --generate-completion > /etc/bash_completion.d/hotbox
+# or for zsh
+sudo hotbox --generate-completion > /usr/share/zsh/site-functions/_hotbox
+```
 
 ### Backup and Rollback
 - Backs up `/etc/fstab`, crontab, iptables rules, and web server TLS configs before changes.
@@ -292,6 +291,17 @@ sudo hotbox --harden
 
 # CI-safe dry run with JSON output
 sudo hotbox --profile=cis-baseline --dry-run --log-format=json
+
+# Cloud / container profiles
+sudo hotbox --profile=aws-baseline
+sudo hotbox --profile=docker-host
+
+# Audit current state without making changes
+sudo hotbox --audit
+sudo hotbox --audit --report=/tmp/hotbox-report.json
+
+# Install shell completion
+sudo hotbox --generate-completion > /etc/bash_completion.d/hotbox
 
 # Override summary host (NAT/VPS)
 sudo SUMMARY_HOST_OVERRIDE=203.0.113.10 hotbox --auto
