@@ -90,8 +90,19 @@ if [ ! -f "$HOTBOX_SH" ]; then
 fi
 
 # Build SSH options
+# StrictHostKeyChecking=yes requires hosts to be in known_hosts before use.
+# To add a host: ssh-keyscan -H <host> >> ~/.ssh/known_hosts
+# To trust first-time connections explicitly, set HOTBOX_TRUST_NEW_HOSTS=yes.
+_strict="${HOTBOX_TRUST_NEW_HOSTS:-no}"
+if [ "$_strict" = "yes" ]; then
+  echo "[WARN] HOTBOX_TRUST_NEW_HOSTS=yes — host keys will be accepted on first connection (MITM risk)" >&2
+  _strict_opt="accept-new"
+else
+  _strict_opt="yes"
+fi
+
 SSH_OPTS=(
-  -o "StrictHostKeyChecking=accept-new"
+  -o "StrictHostKeyChecking=${_strict_opt}"
   -o "BatchMode=yes"
   -o "ConnectTimeout=${HOTBOX_TIMEOUT}"
   -o "PasswordAuthentication=no"
@@ -103,13 +114,17 @@ fi
 
 _run_host() {
   local host="$1"
-  local remote_dir="/tmp/hotbox-remote-$$"
   local log_prefix="[${host}]"
 
   echo "${log_prefix} Connecting..."
 
-  # Create remote working directory
-  ssh "${SSH_OPTS[@]}" "${HOTBOX_SSH_USER}@${host}" "mkdir -p '${remote_dir}' && chmod 0700 '${remote_dir}'"
+  # Create remote temp directory via mktemp to avoid predictable PID-based paths
+  local remote_dir
+  remote_dir=$(ssh "${SSH_OPTS[@]}" "${HOTBOX_SSH_USER}@${host}" 'mktemp -d /tmp/hotbox-XXXXXX')
+  if [ -z "$remote_dir" ]; then
+    echo "${log_prefix} FAILED: could not create remote temp dir" >&2
+    return 1
+  fi
 
   # Upload hotbox.sh
   scp -q -P "$HOTBOX_SSH_PORT" \
@@ -127,10 +142,17 @@ _run_host() {
 
   echo "${log_prefix} Running hotbox ${HOTBOX_FLAGS[*]:-} ${config_flag:-}..."
 
+  # Serialize flags safely using printf %q so shell metacharacters in flag
+  # values are quoted before being interpreted by the remote bash shell.
+  local serialized_flags=""
+  if [ "${#HOTBOX_FLAGS[@]}" -gt 0 ]; then
+    serialized_flags=$(printf '%q ' "${HOTBOX_FLAGS[@]}")
+  fi
+
   # Execute hotbox.sh remotely as root
   # shellcheck disable=SC2029
   ssh "${SSH_OPTS[@]}" "${HOTBOX_SSH_USER}@${host}" \
-    "sudo bash '${remote_dir}/hotbox.sh' ${config_flag} ${HOTBOX_FLAGS[*]:-} 2>&1" | \
+    "sudo bash '${remote_dir}/hotbox.sh' ${config_flag} ${serialized_flags} 2>&1" | \
     sed "s/^/${log_prefix} /"
 
   local exit_code="${PIPESTATUS[0]}"

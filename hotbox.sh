@@ -26,8 +26,8 @@ APACHE_MOVED_TO_8080="no"
 
 # Defaults for runtime files and flags
 LOGFILE="${LOGFILE:-./hotbox.log}"
-BACKUP_DIR="${BACKUP_DIR:-./hotbox_backup_$(date +%Y%m%d_%H%M%S)}"
-ROLLBACK_SCRIPT="${ROLLBACK_SCRIPT:-./hotbox_rollback.sh}"
+BACKUP_DIR="${BACKUP_DIR:-/root/hotbox_backup_$(date +%Y%m%d_%H%M%S)}"
+ROLLBACK_SCRIPT="${ROLLBACK_SCRIPT:-/root/hotbox_rollback.sh}"
 
 # Default control flags
 DRY_RUN=${DRY_RUN:-0}
@@ -1124,15 +1124,16 @@ setup_firewall_iptables() {
     return
   fi
 
-  # Flush existing rules
-  run_cmd iptables -F
-  run_cmd iptables -X
-  run_cmd iptables -Z
-
-  # Default policy to DROP
+  # Set DROP policy BEFORE flushing to avoid the brief open-firewall window
+  # that would exist if flush ran first while the old policy was ACCEPT.
   run_cmd iptables -P INPUT DROP
   run_cmd iptables -P FORWARD DROP
   run_cmd iptables -P OUTPUT ACCEPT
+
+  # Flush existing rules (policy is already DROP, so no open window)
+  run_cmd iptables -F
+  run_cmd iptables -X
+  run_cmd iptables -Z
 
   # Accept localhost traffic
   run_cmd iptables -A INPUT -i lo -j ACCEPT
@@ -1650,6 +1651,10 @@ harden_ssh() {
   harden_conf+="MACs hmac-sha2-512,hmac-sha2-256\n"
   harden_conf+="Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com\n"
   if [ -n "${SSH_ALLOWED_USERS:-}" ]; then
+    # Validate: only alphanumeric, underscore, hyphen, dot, @, and spaces
+    if [[ "$SSH_ALLOWED_USERS" =~ [^a-zA-Z0-9_@.\ -] ]]; then
+      error "SSH_ALLOWED_USERS contains invalid characters (no newlines or shell metacharacters allowed)"
+    fi
     harden_conf+="AllowUsers ${SSH_ALLOWED_USERS}\n"
   fi
 
@@ -1945,7 +1950,9 @@ apply_ip_blocklists() {
       if [ "$DRY_RUN" -eq 1 ]; then
         echo "[DRY-RUN] Would download and add Spamhaus DROP list IPs."
       else
-        local spamhaus_tmp="/tmp/spamhaus_drop.txt"
+        local spamhaus_tmp
+        spamhaus_tmp=$(mktemp /tmp/spamhaus_XXXXXX.txt)
+        trap 'rm -f "$spamhaus_tmp"' RETURN
         curl -fsSL https://www.spamhaus.org/drop/drop.txt -o "$spamhaus_tmp"
 
         # Validate file has IP addresses
@@ -1976,7 +1983,9 @@ apply_ip_blocklists() {
       if [ "$DRY_RUN" -eq 1 ]; then
         echo "[DRY-RUN] Would download and add Emerging Threats IP blocklist IPs."
       else
-        local et_tmp="/tmp/et_blocks.txt"
+        local et_tmp
+        et_tmp=$(mktemp /tmp/etblocks_XXXXXX.txt)
+        trap 'rm -f "$et_tmp"' RETURN
         curl -fsSL https://rules.emergingthreats.net/fwrules/emerging-Block-IPs.txt -o "$et_tmp"
 
         if ! grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' "$et_tmp"; then
@@ -2025,6 +2034,14 @@ setup_patchme_purgeme() {
   local current_cron new_cron
   current_cron=$(crontab -l 2>/dev/null | grep -v 'PatchMe' | grep -v 'PurgeMe' || true)
   new_cron="$current_cron"
+
+  # Validate schedules before embedding in crontab (guards config-file injection path)
+  if [ "$ENABLE_PATCHME" = "yes" ]; then
+    validate_cron_schedule "$PATCHME_SCHEDULE" || error "Invalid PATCHME_SCHEDULE: $PATCHME_SCHEDULE"
+  fi
+  if [ "$ENABLE_PURGEME" = "yes" ]; then
+    validate_cron_schedule "$PURGEME_SCHEDULE" || error "Invalid PURGEME_SCHEDULE: $PURGEME_SCHEDULE"
+  fi
 
   # PatchMe cron job (universal, from One-Liners repo)
   if [ "$ENABLE_PATCHME" = "yes" ]; then
@@ -2114,6 +2131,10 @@ setup_ld_preload_hiding() {
     local sofile="/usr/local/lib/libhideproc.so"
     local src="${sofile}.c"
     local _hide_name="${C2_FAKE_PROCNAME:-c2}"
+    # Restrict to safe characters before embedding in C string literal
+    if [[ ! "$_hide_name" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+      error "C2_FAKE_PROCNAME must contain only alphanumeric characters, underscores, or hyphens"
+    fi
     cat > "$src" <<EOF
 #include <dirent.h>
 #include <string.h>
@@ -2218,11 +2239,18 @@ setup_remote_logging() {
   if [ "$C2_REMOTE_LOGGING" = "yes" ]; then
     local rhost="$C2_LOG_REMOTE_HOST"
     local rport="$C2_LOG_REMOTE_PORT"
+    # Validate to prevent newline injection into rsyslog.conf
+    if [[ ! "$rhost" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+      error "C2_LOG_REMOTE_HOST contains invalid characters: $rhost"
+    fi
+    if [[ ! "$rport" =~ ^[0-9]+$ ]] || (( rport < 1 || rport > 65535 )); then
+      error "C2_LOG_REMOTE_PORT must be a number 1-65535: $rport"
+    fi
     if [ "$DRY_RUN" -eq 1 ]; then
       echo "[DRY-RUN] Would append '*.* @$rhost:$rport' to /etc/rsyslog.conf and restart rsyslog"
     else
-  echo "*.* @$rhost:$rport" >> /etc/rsyslog.conf
-  safe_systemctl restart rsyslog || true
+      echo "*.* @${rhost}:${rport}" >> /etc/rsyslog.conf
+      safe_systemctl restart rsyslog || true
     fi
     log "Remote syslog forwarding enabled to $rhost:$rport."
   fi
@@ -2756,15 +2784,19 @@ prompt_c2_settings() {
 # IPV6_ENABLED, C2_PORT, ENABLE_PATCHME, etc.). See hotbox.conf.example.
 load_config_file() {
   local f="$1"
-  if [ -z "$f" ]; then
-    return 0
-  fi
-  if [ ! -f "$f" ]; then
-    error "--config: file not found: $f"
-  fi
-  if [ ! -r "$f" ]; then
-    error "--config: file not readable: $f"
-  fi
+  [ -z "$f" ] && return 0
+  [ ! -f "$f" ] && error "--config: file not found: $f"
+  [ ! -r "$f" ] && error "--config: file not readable: $f"
+  # Enforce root ownership and no group/world write — the file is sourced as
+  # shell code with root privileges, so a writable config is a root backdoor.
+  local _owner _perms
+  _owner=$(stat -c '%u' "$f" 2>/dev/null || stat -f '%u' "$f" 2>/dev/null || echo "unknown")
+  _perms=$(stat -c '%a' "$f" 2>/dev/null || stat -f '%OLp' "$f" 2>/dev/null || echo "000")
+  [ "$_owner" != "0" ] && error "--config: $f must be owned by root (uid 0), found uid=$_owner"
+  case "$_perms" in
+    [46][04][04]|[46][04]0|[46]00) : ;;
+    *) error "--config: $f must not be group/world writable (found permissions $_perms)" ;;
+  esac
   # shellcheck disable=SC1090
   . "$f"
   log "Loaded config file: $f"
@@ -3214,6 +3246,15 @@ SUDO_EOF
 setup_wireguard() {
   [ "${ENABLE_WIREGUARD:-no}" = "no" ] && return 0
   log "Setting up WireGuard VPN..."
+  # Validate all inputs before any filesystem or network operations
+  [[ "$WG_INTERFACE" =~ ^[a-zA-Z0-9_-]{1,15}$ ]] || \
+    error "Invalid WG_INTERFACE '$WG_INTERFACE' (alphanumeric/underscore/hyphen, max 15 chars)"
+  [[ "$WG_PORT" =~ ^[0-9]+$ ]] && (( WG_PORT > 0 && WG_PORT < 65536 )) || \
+    error "Invalid WG_PORT '$WG_PORT' (must be 1-65535)"
+  [[ "$WG_NETWORK" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$ ]] || \
+    error "Invalid WG_NETWORK '$WG_NETWORK' (expected CIDR, e.g. 10.0.0.1/24)"
+  [[ "$WG_DNS" =~ ^[0-9a-fA-F.:]+$ ]] || \
+    error "Invalid WG_DNS '$WG_DNS' (expected IP address)"
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "[DRY-RUN] Would install wireguard-tools, generate keypair, write /etc/wireguard/${WG_INTERFACE}.conf"
     return 0
@@ -3231,15 +3272,23 @@ setup_wireguard() {
   local wg_dir="/etc/wireguard"
   mkdir -p "$wg_dir"
   chmod 0700 "$wg_dir"
-  local priv_key pub_key
-  priv_key=$(wg genkey)
-  pub_key=$(echo "$priv_key" | wg pubkey)
-  local priv_file="${wg_dir}/server_private.key"
-  printf '%s\n' "$priv_key" > "$priv_file"
-  chmod 0600 "$priv_file"
   local conf="${wg_dir}/${WG_INTERFACE}.conf"
+  local priv_file="${wg_dir}/server_private.key"
+  # Idempotency guard: skip key regeneration if conf already exists
+  if [ -f "$conf" ] && [ -f "$priv_file" ]; then
+    log "WireGuard config already exists at $conf; skipping key generation. Remove $conf to force regeneration."
+    return 0
+  fi
+  local priv_key pub_key
+  priv_key=$(wg genkey) || error "wg genkey failed"
+  [ -z "$priv_key" ] && error "wg genkey returned empty key"
+  pub_key=$(printf '%s' "$priv_key" | wg pubkey) || error "wg pubkey derivation failed"
+  # Write key with restrictive umask before any chmod race
+  (umask 077; printf '%s\n' "$priv_key" > "$priv_file")
   backup_file "$conf"
-  cat > "$conf" <<WG_EOF
+  # Write conf with restrictive umask (contains PrivateKey); chmod is a no-op since
+  # /etc/wireguard is 0700, but belt-and-suspenders avoids any race window.
+  (umask 077; cat > "$conf" <<WG_EOF
 [Interface]
 Address = ${WG_NETWORK}
 ListenPort = ${WG_PORT}
@@ -3253,6 +3302,7 @@ PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -t nat -D POSTROUTING -
 # PublicKey = <client-public-key>
 # AllowedIPs = 10.0.0.2/32
 WG_EOF
+)
   chmod 0600 "$conf"
   # Enable ip_forward for VPN routing
   if ! grep -q "net.ipv4.ip_forward = 1" /etc/sysctl.d/99-hotbox.conf 2>/dev/null; then
@@ -3324,9 +3374,13 @@ setup_ssh_2fa() {
     # KbdInteractiveAuthentication is the modern name (OpenSSH 8.7+)
     _set_param KbdInteractiveAuthentication yes
   fi
-  local _svc
-  _svc=$(detect_service_name 2>/dev/null || echo "sshd")
-  run_cmd systemctl reload-or-restart "$_svc" 2>/dev/null || true
+  # detect_service_name sets globals, not stdout — look up sshd service name directly
+  local _ssh_svc
+  _ssh_svc=$(systemctl list-unit-files 2>/dev/null | awk '/^(ssh|sshd)\.service/{print $1; exit}')
+  _ssh_svc="${_ssh_svc:-sshd}"
+  if ! run_cmd systemctl reload-or-restart "$_ssh_svc" 2>/dev/null; then
+    log "[WARN] Could not reload sshd after 2FA config; restart manually: systemctl restart $_ssh_svc"
+  fi
   log "[IMPORTANT] SSH 2FA configured. Each user must run 'google-authenticator' once to enroll their TOTP key."
   log "Until enrolled, 'nullok' allows pubkey-only login. Remove 'nullok' from $pam_sshd after all users are enrolled."
 }
@@ -3387,6 +3441,10 @@ SUR_EOF
 setup_modsecurity() {
   [ "${ENABLE_MODSECURITY:-no}" = "no" ] && return 0
   log "Setting up ModSecurity WAF with OWASP Core Rule Set..."
+  case "$MODSEC_ENFORCEMENT_MODE" in
+    On|Off|DetectionOnly) : ;;
+    *) error "Invalid MODSEC_ENFORCEMENT_MODE '${MODSEC_ENFORCEMENT_MODE}' (use On|Off|DetectionOnly)" ;;
+  esac
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "[DRY-RUN] Would install ModSecurity + OWASP CRS (enforcement mode: ${MODSEC_ENFORCEMENT_MODE})"
     return 0
@@ -3456,6 +3514,14 @@ setup_scheduled_audit() {
     echo "[DRY-RUN] Would write /usr/local/sbin/hotbox-audit-cron and /etc/cron.d/hotbox-scheduled-audit"
     return 0
   fi
+  # Validate schedule before embedding in cron file (guards newline injection)
+  validate_cron_schedule "$AUDIT_SCHEDULE" || error "Invalid AUDIT_SCHEDULE: $AUDIT_SCHEDULE"
+  # Strip embedded newlines from values that go into the cron file environment block
+  local _audit_email _audit_webhook
+  _audit_email="${AUDIT_EMAIL//$'\n'/}"
+  _audit_email="${_audit_email//$'\r'/}"
+  _audit_webhook="${AUDIT_WEBHOOK_URL//$'\n'/}"
+  _audit_webhook="${_audit_webhook//$'\r'/}"
   local audit_script="/usr/local/sbin/hotbox-audit-cron"
   cat > "$audit_script" <<AUDITCRON_EOF
 #!/bin/bash
@@ -3489,13 +3555,16 @@ AUDITCRON_EOF
 # Hotbox scheduled security audit (added by Hotbox)
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
-HOTBOX_AUDIT_EMAIL="${AUDIT_EMAIL}"
-HOTBOX_AUDIT_WEBHOOK="${AUDIT_WEBHOOK_URL}"
+HOTBOX_AUDIT_EMAIL="${_audit_email}"
+HOTBOX_AUDIT_WEBHOOK="${_audit_webhook}"
 ${AUDIT_SCHEDULE} root ${audit_script}
 CRON_EOF
   chmod 0644 "$cron_file"
-  log "Scheduled audit configured: cron='${AUDIT_SCHEDULE}' email='${AUDIT_EMAIL}'"
-  [ -n "${AUDIT_WEBHOOK_URL}" ] && log "Audit webhook: ${AUDIT_WEBHOOK_URL}"
+  log "Scheduled audit configured: cron='${AUDIT_SCHEDULE}' email='${_audit_email}'"
+  # Mask token portion of webhook URL in logs (webhooks often embed auth tokens)
+  local _webhook_log
+  _webhook_log=$(printf '%s' "$_audit_webhook" | sed 's|\(https\?://[^/?]*\).*|\1/...|')
+  [ -n "$_audit_webhook" ] && log "Audit webhook endpoint: ${_webhook_log}"
   log "Reports will be written to /var/log/hotbox-audits/ (purged after 30 days)."
 }
 
@@ -3842,13 +3911,22 @@ footer{margin-top:2em;font-size:.85em;color:#6c757d}
 <table>
 <tr><th>Category</th><th>Result</th><th>Finding</th></tr>
 HTML_HEADER
+    local _he
+    _he() {
+      local s="$1"
+      s="${s//&/&amp;}"
+      s="${s//</&lt;}"
+      s="${s//>/&gt;}"
+      s="${s//\"/&quot;}"
+      printf '%s' "$s"
+    }
     for item in "$@"; do
       local cat result msg
       cat=$(echo "$item" | sed 's/.*"category":"\([^"]*\)".*/\1/')
       result=$(echo "$item" | sed 's/.*"result":"\([^"]*\)".*/\1/')
       msg=$(echo "$item" | sed 's/.*"msg":"\([^"]*\)".*/\1/')
       printf '<tr><td>%s</td><td class="r-%s">%s</td><td>%s</td></tr>\n' \
-        "$cat" "$result" "$result" "$msg"
+        "$(_he "$cat")" "$(_he "$result")" "$(_he "$result")" "$(_he "$msg")"
     done
     cat <<HTML_FOOTER
 </table>
