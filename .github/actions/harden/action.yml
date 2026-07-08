@@ -1,0 +1,91 @@
+name: 'Hotbox Harden'
+description: 'Run hotbox hardening on the current runner. Useful for self-hosted runners that need a known security baseline before sensitive CI steps.'
+
+inputs:
+  profile:
+    description: 'Named profile to apply (cis-baseline, web-baseline, aws-baseline, gcp-baseline, docker-host). Leave blank to use flag-based config.'
+    required: false
+    default: ''
+  flags:
+    description: 'Additional hotbox.sh flags (e.g. "--harden=ssh --dry-run"). Passed verbatim after the profile flag.'
+    required: false
+    default: '--harden=ssh --dry-run'
+  config-file:
+    description: 'Path (relative to workspace) to a hotbox.conf file. Sourced before flags.'
+    required: false
+    default: ''
+  enable-redteam:
+    description: 'Set to "true" to pass --enable-redteam (only needed for C2/red-team profiles).'
+    required: false
+    default: 'false'
+  audit-report:
+    description: 'Write an audit report to this path after hardening (e.g. hotbox-report.json or hotbox-report.html).'
+    required: false
+    default: ''
+
+outputs:
+  report-path:
+    description: 'Path to the generated audit report (empty if audit-report input was not set).'
+    value: ${{ steps.harden.outputs.report-path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Validate runner (Linux only)
+      shell: bash
+      run: |
+        if [ "$(uname -s)" != "Linux" ]; then
+          echo "::error::Hotbox only supports Linux runners."
+          exit 1
+        fi
+
+    - name: Run hotbox hardening
+      id: harden
+      shell: bash
+      run: |
+        set -euo pipefail
+        HOTBOX="${GITHUB_ACTION_PATH}/../../../hotbox.sh"
+        if [ ! -f "$HOTBOX" ]; then
+          echo "::error::hotbox.sh not found at $HOTBOX. Make sure you have checked out the hotbox-test repository first."
+          exit 1
+        fi
+
+        HOTBOX_ARGS=()
+
+        if [ -n "${{ inputs.profile }}" ]; then
+          HOTBOX_ARGS+=(--profile="${{ inputs.profile }}")
+        fi
+
+        if [ -n "${{ inputs.config-file }}" ]; then
+          HOTBOX_ARGS+=(--config="${GITHUB_WORKSPACE}/${{ inputs.config-file }}")
+        fi
+
+        if [ "${{ inputs.enable-redteam }}" = "true" ]; then
+          HOTBOX_ARGS+=(--enable-redteam)
+        fi
+
+        REPORT_PATH=""
+        if [ -n "${{ inputs.audit-report }}" ]; then
+          REPORT_PATH="${GITHUB_WORKSPACE}/${{ inputs.audit-report }}"
+          HOTBOX_ARGS+=(--report="$REPORT_PATH")
+        fi
+
+        # Append free-form flags last so they can override profile defaults
+        if [ -n "${{ inputs.flags }}" ]; then
+          read -ra _extra <<< "${{ inputs.flags }}"
+          HOTBOX_ARGS+=("${_extra[@]}")
+        fi
+
+        echo "::group::hotbox ${HOTBOX_ARGS[*]}"
+        sudo bash "$HOTBOX" "${HOTBOX_ARGS[@]}"
+        echo "::endgroup::"
+
+        echo "report-path=${REPORT_PATH}" >> "$GITHUB_OUTPUT"
+
+    - name: Upload audit report artifact
+      if: inputs.audit-report != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: hotbox-audit-report
+        path: ${{ github.workspace }}/${{ inputs.audit-report }}
+        if-no-files-found: warn
