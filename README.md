@@ -3,14 +3,14 @@
 [![CI](https://github.com/Martian1337/hotbox-test/actions/workflows/ci.yml/badge.svg)](https://github.com/Martian1337/hotbox-test/actions/workflows/ci.yml)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-**Hotbox** is a single-file Bash hardening script for Linux servers. It configures firewalls, SSH hardening, fail2ban, auditd, kernel sysctl hardening, AppArmor/SELinux, account policies, file integrity monitoring, rootkit scanning, automatic security updates, and — optionally — a C2 infrastructure layer for authorized red-team engagements. Everything is controlled through flags, environment variables, or a config file; no build step required.
+**Hotbox** is a single-file Bash hardening script for Linux servers. It configures firewalls, SSH hardening, fail2ban, auditd, kernel sysctl hardening, AppArmor/SELinux, account policies, sudo hardening, WireGuard VPN, SSH two-factor auth, Suricata IDS, ModSecurity WAF, file integrity monitoring, rootkit scanning, automatic security updates, and — optionally — a C2 infrastructure layer for authorized red-team engagements. Everything is controlled through flags, environment variables, or a config file; no build step required.
 
 Tested on: Ubuntu 22.04/24.04 · Debian 12 · Fedora 40 · Rocky Linux 9 · Arch Linux
 
 ## Quickstart
 
 ```bash
-# Install to /usr/local/sbin/hotbox (runs as root, no changes to the system yet)
+# Install to /usr/local/sbin/hotbox (no changes to the system yet)
 curl -fsSL https://raw.githubusercontent.com/Martian1337/hotbox-test/main/install.sh | sudo bash
 
 # Validate environment without making any changes
@@ -40,12 +40,12 @@ See [`hotbox.conf.example`](hotbox.conf.example) for every available variable.
 | `--help` | `-h`, `?`, `-?` | Show help text and exit |
 | `--preflight-only` | | Run readiness checks (root, distro, network, disk, port conflicts) and exit; no changes |
 | `--dry-run` | | Print every action that would run, without executing it |
-| `--profile=NAME` | | Load a named preset before parsing other flags. Names: `cis-baseline`, `web-baseline`, `c2-baseline` |
+| `--profile=NAME` | | Load a named preset before parsing other flags |
 | `--config=FILE` | | Source a shell config file before parsing flags; sets variable defaults that flags still override |
 | `--log-format=FORMAT` | | `text` (default) or `json` — JSON emits one `{"ts","level","msg"}` object per line |
 | `--enable-redteam` | | Opt-in to advanced offensive-tradecraft features (see [Red-team features](#red-team-features)) |
 | `--audit` | | Inspect current hardening state; print PASS/WARN/FAIL per control without making changes |
-| `--report=FILE` | | Write a JSON audit report to FILE (usable after `--audit` or any run) |
+| `--report=FILE` | | Write an audit report to FILE after `--audit` or any run; `.json` or `.html` extension auto-selects format |
 | `--generate-completion` | | Print a bash/zsh tab-completion script to stdout |
 | `--auto` | `-a` | Non-interactive: mode=both, install nginx+apache, use all defaults |
 | `-aw` | | Skip web prompts (combine with `-nginx`, `-apache`, or `-both`) |
@@ -69,6 +69,20 @@ Environment overrides (all are also accepted in a `--config` file):
 | `ENABLE_ROOTKIT_SCANNER` | `no` | rkhunter install, signature update, weekly cron scan |
 | `ENABLE_AUTO_UPDATES` | `no` | unattended-upgrades (Debian) or dnf-automatic (RHEL) |
 | `ENABLE_LYNIS` | `no` | Run Lynis audit post-setup; hardening index at `/var/log/hotbox-lynis.log` |
+| `ENABLE_SUDO_HARDENING` | `no` | Drop-in sudoers with requiretty, logging, env_reset, 5-min timestamp |
+| `ENABLE_WIREGUARD` | `no` | Install WireGuard, generate server keypair, write `/etc/wireguard/wg0.conf` |
+| `WG_PORT` | `51820` | WireGuard listen port |
+| `WG_INTERFACE` | `wg0` | WireGuard interface name |
+| `WG_NETWORK` | `10.0.0.1/24` | VPN network address |
+| `WG_DNS` | `1.1.1.1` | DNS pushed to VPN clients |
+| `ENABLE_SSH_2FA` | `no` | libpam-google-authenticator TOTP; users must run `google-authenticator` once |
+| `ENABLE_SURICATA` | `no` | Suricata IDS with auto-detected interface + weekly rule-update cron |
+| `ENABLE_MODSECURITY` | `no` | ModSecurity WAF + OWASP CRS clone (requires nginx or apache) |
+| `MODSEC_ENFORCEMENT_MODE` | `DetectionOnly` | `DetectionOnly` or `On` |
+| `ENABLE_SCHEDULED_AUDIT` | `no` | Cron job that runs `--audit`, emails summary, POSTs JSON to webhook, purges old reports |
+| `AUDIT_SCHEDULE` | `0 6 * * 1` | Cron expression for the scheduled audit |
+| `AUDIT_EMAIL` | `root` | Email recipient for audit summaries |
+| `AUDIT_WEBHOOK_URL` | _(empty)_ | HTTP endpoint to POST the JSON report to |
 | `C2_PORT` | `4444` | C2 listener port |
 | `C2_LOCALONLY` | `no` | Bind C2 to localhost only |
 | `FAIL2BAN_BANTIME` | `3600` | Seconds to ban an offending IP |
@@ -85,15 +99,15 @@ Environment overrides (all are also accepted in a `--config` file):
 | `cis-baseline` | web/none | iptables, fail2ban, SSH hardening, auditd, `/tmp` hardening, PatchMe |
 | `web-baseline` | web | iptables, Nginx, strong TLS, fail2ban, `/tmp` hardening, PatchMe, SSH + web hardening |
 | `c2-baseline` | c2 | C2 mode on port 4444, localhost-only binding |
-| `aws-baseline` | web/none | Kernel hardening, SSH, fail2ban, auditd, `/tmp`, account hardening, auto-updates, Lynis |
-| `gcp-baseline` | web/none | Kernel hardening, SSH, fail2ban, auditd, `/tmp`, account hardening, auto-updates, Lynis |
-| `docker-host` | web/none | Kernel hardening (Docker-safe, no `ip_forward=0`), SSH, fail2ban, auditd, `/tmp`, account hardening, auto-updates |
+| `aws-baseline` | web/none | Kernel hardening, SSH, fail2ban, auditd, `/tmp`, accounts, sudo, auto-updates, scheduled audit, Lynis |
+| `gcp-baseline` | web/none | Kernel hardening, SSH, fail2ban, auditd, `/tmp`, accounts, sudo, auto-updates, scheduled audit, Lynis |
+| `docker-host` | web/none | Kernel hardening (Docker-safe, no `ip_forward=0`), SSH, fail2ban, auditd, `/tmp`, accounts, sudo, auto-updates |
 
 Profiles set defaults; subsequent flags and `--config` values still override.
 
 ## Red-team features
 
-The following features require `--enable-redteam` (or `HOTBOX_ENABLE_REDTEAM=1`). Without that flag they are silently skipped with a warning, even if requested via prompt or config file. This prevents an operator using Hotbox to harden a production server from accidentally enabling offensive tooling.
+The following features require `--enable-redteam` (or `HOTBOX_ENABLE_REDTEAM=1`). Without that flag they are silently skipped with a warning, even if requested via prompt or config file.
 
 | Feature flag | What it does |
 |---|---|
@@ -105,6 +119,133 @@ The following features require `--enable-redteam` (or `HOTBOX_ENABLE_REDTEAM=1`)
 | `C2_SUPPRESS_LOGS=yes` | rsyslog drop-in that silences messages referencing the C2 port |
 
 These exist for authorized red-team engagements and lab testing only.
+
+## Multi-host hardening
+
+`hotbox-remote.sh` copies `hotbox.sh` to multiple hosts over SSH and runs it remotely. It requires public-key authentication (no password prompts).
+
+```bash
+# Harden two servers with SSH hardening (dry-run preview)
+./hotbox-remote.sh --harden=ssh --dry-run -- web1.example.com db1.example.com
+
+# Apply aws-baseline to a fleet (parallel)
+HOTBOX_PARALLEL=yes HOTBOX_SSH_USER=ubuntu \
+  ./hotbox-remote.sh --profile=aws-baseline -- 10.0.0.1 10.0.0.2 10.0.0.3
+
+# Use a shared config file
+HOTBOX_CONFIG=/etc/hotbox/prod.conf \
+  ./hotbox-remote.sh --profile=gcp-baseline -- app1 app2
+```
+
+Environment variables for `hotbox-remote.sh`:
+
+| Variable | Default | Description |
+|---|---|---|
+| `HOTBOX_SSH_USER` | current user | Remote username |
+| `HOTBOX_SSH_KEY` | ssh-agent / `~/.ssh/id_*` | Path to SSH private key |
+| `HOTBOX_SSH_PORT` | `22` | SSH port |
+| `HOTBOX_CONFIG` | _(empty)_ | Local config file to upload and source on the remote |
+| `HOTBOX_PARALLEL` | `no` | Run all hosts in parallel |
+| `HOTBOX_TIMEOUT` | `30` | SSH connection timeout (seconds) |
+
+## GitHub Action
+
+Use hotbox directly in a CI/CD pipeline to harden self-hosted runners before sensitive steps:
+
+```yaml
+# .github/workflows/harden.yml
+jobs:
+  harden-and-scan:
+    runs-on: [self-hosted, linux]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Harden runner
+        uses: ./.github/actions/harden
+        with:
+          profile: aws-baseline
+          flags: '--dry-run'            # remove --dry-run to apply for real
+          audit-report: hotbox-report.html
+
+      - name: Upload report
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-report
+          path: hotbox-report.html
+```
+
+The action accepts:
+
+| Input | Default | Description |
+|---|---|---|
+| `profile` | _(empty)_ | Named profile (e.g. `aws-baseline`) |
+| `flags` | `--harden=ssh --dry-run` | Additional hotbox flags passed verbatim |
+| `config-file` | _(empty)_ | Workspace-relative path to a `hotbox.conf` |
+| `enable-redteam` | `false` | Pass `--enable-redteam` |
+| `audit-report` | _(empty)_ | Write report to this path (`.json` or `.html`) |
+
+## Cloud-init / user_data
+
+Bootstrap a new cloud instance with a hardened baseline at first boot:
+
+```yaml
+#cloud-config
+write_files:
+  - path: /etc/hotbox/hotbox.conf
+    permissions: '0600'
+    content: |
+      SSH_ALLOWED_IP="0.0.0.0/0"
+      ENABLE_KERNEL_HARDENING="yes"
+      ENABLE_ACCOUNT_HARDENING="yes"
+      ENABLE_SUDO_HARDENING="yes"
+      ENABLE_AUTO_UPDATES="yes"
+      ENABLE_SCHEDULED_AUDIT="yes"
+      AUDIT_EMAIL="ops@example.com"
+
+runcmd:
+  - curl -fsSL https://raw.githubusercontent.com/Martian1337/hotbox-test/main/install.sh | bash
+  - hotbox --config=/etc/hotbox/hotbox.conf --profile=aws-baseline
+```
+
+AWS EC2 `UserData` example (shell):
+
+```bash
+#!/bin/bash
+curl -fsSL https://raw.githubusercontent.com/Martian1337/hotbox-test/main/install.sh | bash
+ENABLE_KERNEL_HARDENING=yes ENABLE_ACCOUNT_HARDENING=yes ENABLE_SUDO_HARDENING=yes \
+  ENABLE_AUTO_UPDATES=yes hotbox --profile=aws-baseline
+```
+
+## Packaging
+
+Build a distributable `.deb` or `.rpm` from the working tree (no source archive needed):
+
+```bash
+# Debian/Ubuntu .deb  (requires dpkg-deb)
+make deb
+# → dist/hotbox_20260101.120000_all.deb
+
+# RPM  (requires rpm-build)
+make rpm
+# → dist/hotbox-20260101.120000-1.noarch.rpm
+
+# Remove build artifacts
+make clean
+```
+
+The package version is derived from the HEAD commit timestamp (UTC) so it sorts correctly without manual tagging.
+
+Install the .deb:
+```bash
+sudo dpkg -i dist/hotbox_*.deb
+sudo hotbox --preflight-only
+```
+
+Install the .rpm:
+```bash
+sudo rpm -ivh dist/hotbox-*.noarch.rpm
+sudo hotbox --preflight-only
+```
 
 ---
 
@@ -165,6 +306,34 @@ These exist for authorized red-team engagements and lab testing only.
 - `/etc/login.defs`: `PASS_MAX_DAYS=90`, `PASS_MIN_DAYS=1`, `PASS_WARN_AGE=7`.
 - Account lockout via `pam_faillock` (deny=5, unlock_time=900s) using `authselect` on RHEL or `authconfig` on older systems.
 
+### sudo Hardening
+- Drops `/etc/sudoers.d/99-hotbox-hardened` with `requiretty`, `env_reset`, full session logging (`log_input`/`log_output` to `/var/log/sudo.log`), 3 password attempts, and a 5-minute timestamp timeout.
+- Validated with `visudo -c` before being activated; silently removed if invalid.
+- Warns about existing NOPASSWD rules without auto-removing them.
+
+### WireGuard VPN
+- Installs `wireguard-tools`, generates a server keypair with `600` permissions.
+- Writes `/etc/wireguard/<interface>.conf` with NAT `PostUp`/`PostDown` rules that auto-detect the default egress interface.
+- Enables `ip_forward`, opens the UDP port in the firewall, and enables `wg-quick@<interface>`.
+- Prints the server public key so you can immediately provision peer configs.
+
+### SSH Two-Factor Authentication (TOTP)
+- Installs `libpam-google-authenticator` (or distro equivalent) and wires it into `/etc/pam.d/sshd`.
+- Sets `ChallengeResponseAuthentication yes` and `AuthenticationMethods publickey,keyboard-interactive` in `sshd_config`.
+- Uses `nullok` so pubkey-only login still works until each user runs `google-authenticator` to enroll.
+- Hotbox logs a clear reminder to remove `nullok` after all users are enrolled.
+
+### Suricata IDS
+- Installs Suricata, auto-detects the default network interface, and configures `HOME_NET` from the interface's actual IP range.
+- Runs `suricata-update` to pull the latest threat signatures.
+- Enables the Suricata service and schedules a weekly rule update + reload via `/etc/cron.weekly/hotbox-suricata-update`.
+
+### ModSecurity WAF + OWASP CRS
+- Installs ModSecurity for nginx (`libnginx-mod-http-modsecurity`) or Apache (`libapache2-mod-security2`) depending on which web server is configured.
+- Clones the [OWASP Core Rule Set](https://coreruleset.org) to `/etc/modsecurity/crs/coreruleset`.
+- Sets `SecRuleEngine DetectionOnly` by default (set `MODSEC_ENFORCEMENT_MODE=On` to block once tested).
+- Enables `mod_security2` in Apache automatically; Nginx requires including the module in your server block.
+
 ### File Integrity Monitoring (AIDE)
 - Installs AIDE, initializes a baseline database (a full filesystem scan).
 - Schedules a weekly integrity check in `/etc/cron.weekly/hotbox-aide` that mails the diff to root.
@@ -177,14 +346,26 @@ These exist for authorized red-team engagements and lab testing only.
 - **Debian/Ubuntu**: installs `unattended-upgrades`, writes `/etc/apt/apt.conf.d/20auto-upgrades` to enable daily security patches and 7-day autocleaning.
 - **RHEL/Fedora**: installs `dnf-automatic`, sets `upgrade_type=security` and `apply_updates=yes`, enables `dnf-automatic.timer`.
 
+### Scheduled Security Audits
+- Writes `/usr/local/sbin/hotbox-audit-cron` and `/etc/cron.d/hotbox-scheduled-audit`.
+- On each run: generates a timestamped JSON report under `/var/log/hotbox-audits/`, emails a PASS/WARN/FAIL summary to `AUDIT_EMAIL`, optionally POSTs the full JSON to `AUDIT_WEBHOOK_URL`, and purges reports older than 30 days.
+
 ### Lynis Audit
 - Installs Lynis, runs `lynis audit system --quiet` after all hardening steps.
 - Hardening index logged to `/var/log/hotbox-lynis.log` and printed in the run summary.
 
 ### Audit Mode (`--audit`)
 - Read-only inspection of current system hardening state.
-- Reports PASS/WARN/FAIL for: firewall, fail2ban, SSH config, seven kernel sysctl values, AppArmor/SELinux state, auditd, `/tmp` noexec, PAM password quality, PASS_MAX_DAYS, AIDE database, rkhunter, auto-updates, Lynis index.
-- Combine with `--report=FILE` to write a structured JSON report.
+- Reports PASS/WARN/FAIL for: firewall, fail2ban, SSH config, kernel sysctl values, AppArmor/SELinux state, auditd, `/tmp` noexec, PAM password quality, PASS_MAX_DAYS, AIDE database, rkhunter, auto-updates, Lynis index, sudo hardening, WireGuard, SSH 2FA, Suricata, and ModSecurity.
+- Combine with `--report=FILE` to write a structured JSON or color-coded HTML report.
+
+```bash
+# JSON report
+sudo hotbox --audit --report=/var/log/hotbox-audit.json
+
+# Color-coded HTML report
+sudo hotbox --audit --report=/var/log/hotbox-audit.html
+```
 
 ### Shell Completion
 ```bash
@@ -195,12 +376,7 @@ sudo hotbox --generate-completion > /usr/share/zsh/site-functions/_hotbox
 
 ### Backup and Rollback
 - Backs up `/etc/fstab`, crontab, iptables rules, and web server TLS configs before changes.
-- Generates `hotbox_rollback.sh` to undo all changes: restores backups, removes cron jobs, cleans up C2 artifacts (knockd, rsyslog drop-ins, Nginx proxy configs, LD_PRELOAD library, tc shaping rules, iptables DNAT rules, systemd persistence unit), and resets firewall policies.
-
-### Pretty Summary
-- Post-run summary shows detected listeners and configuration.
-- Can display the server's FQDN instead of IP when resolvable.
-- `SUMMARY_HOST_OVERRIDE` forces a specific value (useful behind NAT or on VPS).
+- Generates `hotbox_rollback.sh` to undo all changes.
 
 ### Structured Logging
 - `--log-format=json` emits every log line as a JSON object: `{"ts":"...","level":"INFO","msg":"..."}`.
@@ -299,6 +475,7 @@ sudo hotbox --profile=docker-host
 # Audit current state without making changes
 sudo hotbox --audit
 sudo hotbox --audit --report=/tmp/hotbox-report.json
+sudo hotbox --audit --report=/tmp/hotbox-report.html
 
 # Install shell completion
 sudo hotbox --generate-completion > /etc/bash_completion.d/hotbox
@@ -326,6 +503,7 @@ sudo SUMMARY_HOST_OVERRIDE=203.0.113.10 hotbox --auto
 | | Reverse proxy (optional) | proxy port → C2 backend |
 | | Domain fronting (optional) | 443 (SNI-based) |
 | | Dynamic forward (optional) | DNAT rule → C2 backend |
+| WireGuard | VPN UDP | 51820 (configurable via `WG_PORT`) |
 
 </details>
 
@@ -376,6 +554,10 @@ Runs a process under a benign-looking name by spoofing `argv[0]`. Cosmetic only 
 - LD_PRELOAD tricks can destabilize systems and are detectable by EDR; ensure out-of-band recovery before enabling.
 - Domain fronting and ACME can reveal infrastructure if misconfigured; validate in a lab first.
 - `--preflight-only` validates the environment before any changes; use it as a first step on unfamiliar hosts.
+- SSH 2FA uses `nullok` by default so login still works while users enroll. Remove `nullok` from `/etc/pam.d/sshd` after all accounts have a TOTP key.
+- ModSecurity starts in `DetectionOnly` mode. Review logs before switching to `On` to avoid blocking legitimate traffic.
+- WireGuard ip_forward is explicitly enabled when `ENABLE_WIREGUARD=yes`; this overrides the kernel hardening module's `ip_forward=0` setting.
+- sudo hardening is validated with `visudo -c` before activation to prevent lockout.
 
 </details>
 

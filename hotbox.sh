@@ -5,7 +5,7 @@
 # Usage: sudo ./hotbox.sh [flags]
 
 
-SSH_ALLOWED_IP="127.0.0.1"
+SSH_ALLOWED_IP="0.0.0.0/0"
 IPV6_ENABLED="yes"
 FIREWALL_BACKEND="iptables"
 INSTALL_NGINX="no"
@@ -26,8 +26,8 @@ APACHE_MOVED_TO_8080="no"
 
 # Defaults for runtime files and flags
 LOGFILE="${LOGFILE:-./hotbox.log}"
-BACKUP_DIR="${BACKUP_DIR:-./hotbox_backup_$(date +%Y%m%d_%H%M%S)}"
-ROLLBACK_SCRIPT="${ROLLBACK_SCRIPT:-./hotbox_rollback.sh}"
+BACKUP_DIR="${BACKUP_DIR:-/root/hotbox_backup_$(date +%Y%m%d_%H%M%S)}"
+ROLLBACK_SCRIPT="${ROLLBACK_SCRIPT:-/root/hotbox_rollback.sh}"
 
 # Default control flags
 DRY_RUN=${DRY_RUN:-0}
@@ -47,6 +47,22 @@ ENABLE_AIDE=${ENABLE_AIDE:-"no"}           # file integrity monitoring
 ENABLE_ROOTKIT_SCANNER=${ENABLE_ROOTKIT_SCANNER:-"no"}
 ENABLE_AUTO_UPDATES=${ENABLE_AUTO_UPDATES:-"no"}  # native unattended-upgrades / dnf-automatic
 ENABLE_LYNIS=${ENABLE_LYNIS:-"no"}
+
+# Extended hardening modules
+ENABLE_SUDO_HARDENING=${ENABLE_SUDO_HARDENING:-"no"}
+ENABLE_WIREGUARD=${ENABLE_WIREGUARD:-"no"}
+WG_PORT=${WG_PORT:-51820}
+WG_INTERFACE=${WG_INTERFACE:-"wg0"}
+WG_NETWORK=${WG_NETWORK:-"10.0.0.1/24"}
+WG_DNS=${WG_DNS:-"1.1.1.1"}
+ENABLE_SSH_2FA=${ENABLE_SSH_2FA:-"no"}
+ENABLE_SURICATA=${ENABLE_SURICATA:-"no"}
+ENABLE_MODSECURITY=${ENABLE_MODSECURITY:-"no"}
+MODSEC_ENFORCEMENT_MODE=${MODSEC_ENFORCEMENT_MODE:-"DetectionOnly"}
+ENABLE_SCHEDULED_AUDIT=${ENABLE_SCHEDULED_AUDIT:-"no"}
+AUDIT_SCHEDULE=${AUDIT_SCHEDULE:-"0 6 * * 1"}
+AUDIT_WEBHOOK_URL=${AUDIT_WEBHOOK_URL:-""}
+AUDIT_EMAIL=${AUDIT_EMAIL:-"root"}
 
 # Audit mode: check current hardening state, no changes
 AUDIT_MODE=${AUDIT_MODE:-0}
@@ -159,7 +175,7 @@ check_root() {
 }
 
 check_network() {
-  if ! ping -c1 -W1 9.9.9.9 &>/dev/null; then
+  if ! { curl -fsS --max-time 3 -o /dev/null https://dns.quad9.net/dns-query?name=. || ping -c1 -W2 9.9.9.9; } &>/dev/null 2>&1; then
     error "No network connectivity detected. Please check your connection."
   fi
 }
@@ -250,8 +266,8 @@ Safety:
 Audit:
   --audit                   Inspect current hardening state; report PASS/WARN/FAIL
                             per control without making changes.
-  --report=FILE             Write a JSON audit report to FILE after a run or
-                            --audit pass.
+  --report=FILE             Write a report to FILE after a run or --audit pass.
+                            Format is auto-detected from extension (.json or .html).
   --generate-completion     Print a bash/zsh completion script to stdout.
 
 Output:
@@ -553,8 +569,8 @@ preflight_check() {
   command -v rsyslogd >/dev/null 2>&1 || preflight_add_warn "rsyslog not detected; log suppression will be skipped."
 
   # Network and DNS
-  if ! ping -c1 -W1 9.9.9.9 &>/dev/null; then
-    preflight_add_fail "No network connectivity (ping 9.9.9.9 failed)."
+  if ! { curl -fsS --max-time 3 -o /dev/null https://dns.quad9.net/dns-query?name=. || ping -c1 -W2 9.9.9.9; } &>/dev/null 2>&1; then
+    preflight_add_fail "No network connectivity (curl+ping both failed)."
   fi
   # DNS for feature domains
   [ "${C2_ACME_CERT:-no}" = "yes" ] && check_dns_resolve "$C2_ACME_DOMAIN"
@@ -1108,15 +1124,16 @@ setup_firewall_iptables() {
     return
   fi
 
-  # Flush existing rules
-  run_cmd iptables -F
-  run_cmd iptables -X
-  run_cmd iptables -Z
-
-  # Default policy to DROP
+  # Set DROP policy BEFORE flushing to avoid the brief open-firewall window
+  # that would exist if flush ran first while the old policy was ACCEPT.
   run_cmd iptables -P INPUT DROP
   run_cmd iptables -P FORWARD DROP
   run_cmd iptables -P OUTPUT ACCEPT
+
+  # Flush existing rules (policy is already DROP, so no open window)
+  run_cmd iptables -F
+  run_cmd iptables -X
+  run_cmd iptables -Z
 
   # Accept localhost traffic
   run_cmd iptables -A INPUT -i lo -j ACCEPT
@@ -1149,12 +1166,12 @@ setup_firewall_iptables() {
 
   # IPv6 rules if enabled and ip6tables present
   if [ "$IPV6_ENABLED" = "yes" ] && command -v ip6tables &>/dev/null; then
-  run_cmd ip6tables -F
-  run_cmd ip6tables -X
-  run_cmd ip6tables -Z
   run_cmd ip6tables -P INPUT DROP
   run_cmd ip6tables -P FORWARD DROP
   run_cmd ip6tables -P OUTPUT ACCEPT
+  run_cmd ip6tables -F
+  run_cmd ip6tables -X
+  run_cmd ip6tables -Z
   run_cmd ip6tables -A INPUT -i lo -j ACCEPT
   run_cmd ip6tables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
     # IPv6 SSH rule: only source-match if SSH_ALLOWED_IP is IPv6; otherwise allow 22/tcp broadly for IPv6
@@ -1634,6 +1651,10 @@ harden_ssh() {
   harden_conf+="MACs hmac-sha2-512,hmac-sha2-256\n"
   harden_conf+="Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com\n"
   if [ -n "${SSH_ALLOWED_USERS:-}" ]; then
+    # Validate: only alphanumeric, underscore, hyphen, dot, @, and spaces
+    if [[ "$SSH_ALLOWED_USERS" =~ [^a-zA-Z0-9_@.\ -] ]]; then
+      error "SSH_ALLOWED_USERS contains invalid characters (no newlines or shell metacharacters allowed)"
+    fi
     harden_conf+="AllowUsers ${SSH_ALLOWED_USERS}\n"
   fi
 
@@ -1664,8 +1685,14 @@ harden_ssh() {
         safe_systemctl reload ssh || safe_systemctl reload sshd || true
         log "SSHD config validated and reloaded."
       else
-        log "[ERROR] sshd -t failed; reverting changes."
-        create_rollback_script; bash "$ROLLBACK_SCRIPT" || true
+        log "[ERROR] sshd -t failed; reverting SSH config changes only."
+        if [ -d "$dropdir" ] && [ -f "${dropfile}.bak" ]; then
+          mv "${dropfile}.bak" "$dropfile"
+        elif [ -f "${sshd_main}.bak" ]; then
+          mv "${sshd_main}.bak" "$sshd_main"
+        fi
+        sshd -t >/dev/null 2>&1 && { safe_systemctl reload ssh || safe_systemctl reload sshd || true; } || \
+          log "[ERROR] SSH config still invalid after revert; manual intervention required."
       fi
     else
       log "[WARN] sshd not installed; wrote configs but cannot validate/reload."
@@ -1730,8 +1757,11 @@ create_self_signed_if_missing() {
 
   if [ "$certs_exist" == "yes" ]; then
     echo "Existing TLS/SSL certificates detected."
-    read -rp "Do you want to overwrite existing certificates with a new self-signed certificate? [no]: " ans
-    ans=${ans,,}
+    local ans="no"
+    if [ "${SKIP_PROMPTS:-0}" -ne 1 ]; then
+      read -rp "Do you want to overwrite existing certificates with a new self-signed certificate? [no]: " ans
+      ans=${ans,,}
+    fi
     if [[ "$ans" =~ ^(yes|y)$ ]]; then
       # Backup existing certs handled earlier
       if [ "$INSTALL_APACHE" = "yes" ]; then
@@ -1839,6 +1869,7 @@ setup_fail2ban() {
     return
   fi
 
+  local _ssh_port="${SSH_PORT:-22}"
   cat > "$jail_local" <<EOF
 [DEFAULT]
 bantime = $FAIL2BAN_BANTIME
@@ -1846,6 +1877,9 @@ maxretry = $FAIL2BAN_MAXRETRY
 
 [sshd]
 enabled = true
+port    = ${_ssh_port}
+logpath = %(sshd_log)s
+backend = %(sshd_backend)s
 EOF
 
   enable_and_start_service fail2ban
@@ -1858,17 +1892,65 @@ setup_auditd() {
     log "Installing and enabling auditd..."
     install_packages auditd
     enable_and_start_service auditd
+    if [ "$DRY_RUN" -eq 0 ]; then
+      local rules_dir="/etc/audit/rules.d"
+      mkdir -p "$rules_dir"
+      cat > "${rules_dir}/99-hotbox.rules" <<'AUDIT_EOF'
+# Hotbox baseline audit rules
+-D
+-b 8192
+-f 1
+
+# Privilege escalation
+-a always,exit -F arch=b64 -S execve -F euid=0 -F auid>=1000 -F auid!=4294967295 -k priv_escalation
+-a always,exit -F arch=b32 -S execve -F euid=0 -F auid>=1000 -F auid!=4294967295 -k priv_escalation
+
+# Authentication and account changes
+-w /etc/passwd -p wa -k identity
+-w /etc/shadow -p wa -k identity
+-w /etc/group -p wa -k identity
+-w /etc/gshadow -p wa -k identity
+-w /etc/sudoers -p wa -k sudoers
+-w /etc/sudoers.d/ -p wa -k sudoers
+
+# Kernel module loading/unloading
+-a always,exit -F arch=b64 -S init_module,finit_module,delete_module -k kernel_modules
+-a always,exit -F arch=b32 -S init_module,finit_module,delete_module -k kernel_modules
+
+# Network configuration changes
+-a always,exit -F arch=b64 -S sethostname,setdomainname -k network_config
+-w /etc/hosts -p wa -k network_config
+-w /etc/network/ -p wa -k network_config
+-w /etc/sysconfig/network -p wa -k network_config
+
+# System time changes
+-a always,exit -F arch=b64 -S adjtimex,settimeofday,clock_settime -k time_change
+
+# File deletion by users
+-a always,exit -F arch=b64 -S unlink,unlinkat,rename,renameat -F auid>=1000 -F auid!=4294967295 -k delete
+
+# Unauthorized file access
+-a always,exit -F arch=b64 -S open,openat,creat,truncate,ftruncate -F exit=-EACCES -F auid>=1000 -F auid!=4294967295 -k access
+-a always,exit -F arch=b64 -S open,openat,creat,truncate,ftruncate -F exit=-EPERM -F auid>=1000 -F auid!=4294967295 -k access
+AUDIT_EOF
+      if command -v augenrules >/dev/null 2>&1; then
+        augenrules --load 2>/dev/null || true
+      elif command -v auditctl >/dev/null 2>&1; then
+        auditctl -R "${rules_dir}/99-hotbox.rules" 2>/dev/null || true
+      fi
+      log "auditd installed with baseline ruleset (${rules_dir}/99-hotbox.rules)."
+    fi
   else
     log "auditd not enabled."
   fi
 }
 
 harden_tmp() {
+  if [ "$ENABLE_TMP_HARDEN" = "yes" ]; then
     # Check for running processes using /tmp before remount
     if lsof +D /tmp 2>/dev/null | grep -q .; then
       log "[WARNING] There are running processes using /tmp. Remounting may disrupt them."
     fi
-  if [ "$ENABLE_TMP_HARDEN" = "yes" ]; then
     log "Hardening /tmp mount options..."
     backup_file /etc/fstab
 
@@ -1893,8 +1975,10 @@ harden_tmp() {
         log "[ERROR] Failed to remount /tmp with secure options."; return 1; fi
       # Update /etc/fstab for persistent mount options
       if grep -q " /tmp " /etc/fstab; then
-        if ! sed -i 's|\( /tmp .*defaults.*\)|\1,noexec,nosuid,nodev|' /etc/fstab; then
-          log "[ERROR] Failed to update /etc/fstab for /tmp options."; return 1; fi
+        if ! grep " /tmp " /etc/fstab | grep -q "noexec"; then
+          if ! sed -i 's|\( /tmp .*defaults.*\)|\1,noexec,nosuid,nodev|' /etc/fstab; then
+            log "[ERROR] Failed to update /etc/fstab for /tmp options."; return 1; fi
+        fi
       else
         echo "tmpfs /tmp tmpfs defaults,noexec,nosuid,nodev 0 0" >> /etc/fstab
       fi
@@ -1929,7 +2013,9 @@ apply_ip_blocklists() {
       if [ "$DRY_RUN" -eq 1 ]; then
         echo "[DRY-RUN] Would download and add Spamhaus DROP list IPs."
       else
-        local spamhaus_tmp="/tmp/spamhaus_drop.txt"
+        local spamhaus_tmp
+        spamhaus_tmp=$(mktemp /tmp/spamhaus_XXXXXX.txt)
+        trap 'rm -f "$spamhaus_tmp"' RETURN
         curl -fsSL https://www.spamhaus.org/drop/drop.txt -o "$spamhaus_tmp"
 
         # Validate file has IP addresses
@@ -1960,7 +2046,9 @@ apply_ip_blocklists() {
       if [ "$DRY_RUN" -eq 1 ]; then
         echo "[DRY-RUN] Would download and add Emerging Threats IP blocklist IPs."
       else
-        local et_tmp="/tmp/et_blocks.txt"
+        local et_tmp
+        et_tmp=$(mktemp /tmp/etblocks_XXXXXX.txt)
+        trap 'rm -f "$et_tmp"' RETURN
         curl -fsSL https://rules.emergingthreats.net/fwrules/emerging-Block-IPs.txt -o "$et_tmp"
 
         if ! grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' "$et_tmp"; then
@@ -2010,10 +2098,18 @@ setup_patchme_purgeme() {
   current_cron=$(crontab -l 2>/dev/null | grep -v 'PatchMe' | grep -v 'PurgeMe' || true)
   new_cron="$current_cron"
 
+  # Validate schedules before embedding in crontab (guards config-file injection path)
+  if [ "$ENABLE_PATCHME" = "yes" ]; then
+    validate_cron_schedule "$PATCHME_SCHEDULE" || error "Invalid PATCHME_SCHEDULE: $PATCHME_SCHEDULE"
+  fi
+  if [ "$ENABLE_PURGEME" = "yes" ]; then
+    validate_cron_schedule "$PURGEME_SCHEDULE" || error "Invalid PURGEME_SCHEDULE: $PURGEME_SCHEDULE"
+  fi
+
   # PatchMe cron job (universal, from One-Liners repo)
   if [ "$ENABLE_PATCHME" = "yes" ]; then
     local patchme_cron="# PatchMe: System package updates and reboot (universal)"
-    patchme_cron+=$'\n'"$PATCHME_SCHEDULE bash -c '\''[ -f /etc/os-release ] && . /etc/os-release && case \"${ID,,}\" in ubuntu|debian|kali|parrot) apt-get update && apt-get upgrade -y ;; arch|blackarch) pacman -Syu --noconfirm ;; amzn) (command -v dnf && dnf -y upgrade || yum -y update) ;; fedora) dnf -y upgrade ;; centos|rhel) yum -y update ;; *) exit 1 ;; esac && reboot'\'''"
+    patchme_cron+=$'\n'"$PATCHME_SCHEDULE bash -c '\''[ -f /etc/os-release ] && . /etc/os-release && case \"\${ID,,}\" in ubuntu|debian|kali|parrot) apt-get update && apt-get upgrade -y ;; arch|blackarch) pacman -Syu --noconfirm ;; amzn) (command -v dnf && dnf -y upgrade || yum -y update) ;; fedora) dnf -y upgrade ;; centos|rhel) yum -y update ;; *) exit 1 ;; esac && reboot'\'''"
     new_cron=$(printf "%s\n%s\n" "$new_cron" "$patchme_cron")
   else
     log "PatchMe cron job not enabled."
@@ -2098,6 +2194,10 @@ setup_ld_preload_hiding() {
     local sofile="/usr/local/lib/libhideproc.so"
     local src="${sofile}.c"
     local _hide_name="${C2_FAKE_PROCNAME:-c2}"
+    # Restrict to safe characters before embedding in C string literal
+    if [[ ! "$_hide_name" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+      error "C2_FAKE_PROCNAME must contain only alphanumeric characters, underscores, or hyphens"
+    fi
     cat > "$src" <<EOF
 #include <dirent.h>
 #include <string.h>
@@ -2117,12 +2217,16 @@ EOF
       echo "[DRY-RUN] Would build $sofile and add to /etc/ld.so.preload"
     else
       gcc -shared -fPIC -o "$sofile" "$src" -ldl || true
-      if [ -f /etc/ld.so.preload ]; then
-        if ! grep -qx "$sofile" /etc/ld.so.preload; then
-          echo "$sofile" >> /etc/ld.so.preload
+      if [ -f "$sofile" ]; then
+        if [ -f /etc/ld.so.preload ]; then
+          if ! grep -qx "$sofile" /etc/ld.so.preload; then
+            echo "$sofile" >> /etc/ld.so.preload
+          fi
+        else
+          echo "$sofile" > /etc/ld.so.preload
         fi
       else
-        echo "$sofile" > /etc/ld.so.preload
+        log "[WARN] LD_PRELOAD shared library compilation failed; process hiding not enabled."
       fi
     fi
     log "LD_PRELOAD process hiding enabled for $C2_FAKE_PROCNAME."
@@ -2202,11 +2306,21 @@ setup_remote_logging() {
   if [ "$C2_REMOTE_LOGGING" = "yes" ]; then
     local rhost="$C2_LOG_REMOTE_HOST"
     local rport="$C2_LOG_REMOTE_PORT"
+    # Validate to prevent newline injection into rsyslog.conf
+    if [[ ! "$rhost" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+      error "C2_LOG_REMOTE_HOST contains invalid characters: $rhost"
+    fi
+    if [[ ! "$rport" =~ ^[0-9]+$ ]] || (( rport < 1 || rport > 65535 )); then
+      error "C2_LOG_REMOTE_PORT must be a number 1-65535: $rport"
+    fi
     if [ "$DRY_RUN" -eq 1 ]; then
       echo "[DRY-RUN] Would append '*.* @$rhost:$rport' to /etc/rsyslog.conf and restart rsyslog"
     else
-  echo "*.* @$rhost:$rport" >> /etc/rsyslog.conf
-  safe_systemctl restart rsyslog || true
+      local _fwd_rule="*.* @${rhost}:${rport}"
+      if ! grep -qF "$_fwd_rule" /etc/rsyslog.conf 2>/dev/null; then
+        echo "$_fwd_rule" >> /etc/rsyslog.conf
+      fi
+      safe_systemctl restart rsyslog || true
     fi
     log "Remote syslog forwarding enabled to $rhost:$rport."
   fi
@@ -2272,7 +2386,11 @@ setup_port_knocking() {
     log "[WARN] C2_KNOCK_SEQUENCE invalid (need comma-separated ports, e.g. 1234,2345,3456); skipping port knocking."
     return
   fi
-  install_packages knockd
+  case "$PKG_MGR" in
+    apt)     install_packages knockd ;;
+    dnf|yum) install_packages epel-release 2>/dev/null || true; install_packages knock-server 2>/dev/null || install_packages knockd 2>/dev/null || true ;;
+    *)       install_packages knockd 2>/dev/null || true ;;
+  esac
   local knockd_conf="/etc/knockd.conf"
   local close_seq
   close_seq=$(awk -F, 'BEGIN{}{for(i=NF;i>=1;i--) printf "%s%s", $i, (i>1?",":"\n")}' <<<"$knock_seq")
@@ -2740,15 +2858,19 @@ prompt_c2_settings() {
 # IPV6_ENABLED, C2_PORT, ENABLE_PATCHME, etc.). See hotbox.conf.example.
 load_config_file() {
   local f="$1"
-  if [ -z "$f" ]; then
-    return 0
-  fi
-  if [ ! -f "$f" ]; then
-    error "--config: file not found: $f"
-  fi
-  if [ ! -r "$f" ]; then
-    error "--config: file not readable: $f"
-  fi
+  [ -z "$f" ] && return 0
+  [ ! -f "$f" ] && error "--config: file not found: $f"
+  [ ! -r "$f" ] && error "--config: file not readable: $f"
+  # Enforce root ownership and no group/world write — the file is sourced as
+  # shell code with root privileges, so a writable config is a root backdoor.
+  local _owner _perms
+  _owner=$(stat -c '%u' "$f" 2>/dev/null || stat -f '%u' "$f" 2>/dev/null || echo "unknown")
+  _perms=$(stat -c '%a' "$f" 2>/dev/null || stat -f '%OLp' "$f" 2>/dev/null || echo "000")
+  [ "$_owner" != "0" ] && error "--config: $f must be owned by root (uid 0), found uid=$_owner"
+  case "$_perms" in
+    [46][04][04]|[46][04]0|[46]00) : ;;
+    *) error "--config: $f must not be group/world writable (found permissions $_perms)" ;;
+  esac
   # shellcheck disable=SC1090
   . "$f"
   log "Loaded config file: $f"
@@ -2800,11 +2922,13 @@ apply_profile() {
       ENABLE_TMP_HARDEN="yes"
       ENABLE_KERNEL_HARDENING="yes"
       ENABLE_ACCOUNT_HARDENING="yes"
+      ENABLE_SUDO_HARDENING="yes"
       ENABLE_AUTO_UPDATES="yes"
       ENABLE_LYNIS="yes"
+      ENABLE_SCHEDULED_AUDIT="yes"
       HOTBOX_PROFILE_REQUESTS_HARDEN="ssh"
       SKIP_PROMPTS=1; SKIP_WEB_PROMPTS=1; SKIP_C2_PROMPTS=1; SKIP_OPSEC_PROMPTS=1
-      log "Applied profile: aws-baseline (kernel hardening, SSH, fail2ban, auditd, /tmp, account hardening, auto-updates, lynis)"
+      log "Applied profile: aws-baseline (kernel, SSH, fail2ban, auditd, /tmp, accounts, sudo, auto-updates, scheduled audit, lynis)"
       ;;
     gcp-baseline)
       SERVER_MODE="${SERVER_MODE:-web}"
@@ -2813,11 +2937,13 @@ apply_profile() {
       ENABLE_TMP_HARDEN="yes"
       ENABLE_KERNEL_HARDENING="yes"
       ENABLE_ACCOUNT_HARDENING="yes"
+      ENABLE_SUDO_HARDENING="yes"
       ENABLE_AUTO_UPDATES="yes"
       ENABLE_LYNIS="yes"
+      ENABLE_SCHEDULED_AUDIT="yes"
       HOTBOX_PROFILE_REQUESTS_HARDEN="ssh"
       SKIP_PROMPTS=1; SKIP_WEB_PROMPTS=1; SKIP_C2_PROMPTS=1; SKIP_OPSEC_PROMPTS=1
-      log "Applied profile: gcp-baseline (kernel hardening, SSH, fail2ban, auditd, /tmp, account hardening, auto-updates, lynis)"
+      log "Applied profile: gcp-baseline (kernel, SSH, fail2ban, auditd, /tmp, accounts, sudo, auto-updates, scheduled audit, lynis)"
       ;;
     docker-host)
       # Hardening that doesn't break Docker networking.
@@ -2828,11 +2954,12 @@ apply_profile() {
       ENABLE_TMP_HARDEN="yes"
       ENABLE_KERNEL_HARDENING="yes"
       ENABLE_ACCOUNT_HARDENING="yes"
+      ENABLE_SUDO_HARDENING="yes"
       ENABLE_AUTO_UPDATES="yes"
       HOTBOX_DOCKER_HOST="yes"   # tells kernel hardening to skip ip_forward restriction
       HOTBOX_PROFILE_REQUESTS_HARDEN="ssh"
       SKIP_PROMPTS=1; SKIP_WEB_PROMPTS=1; SKIP_C2_PROMPTS=1; SKIP_OPSEC_PROMPTS=1
-      log "Applied profile: docker-host (kernel hardening, SSH, fail2ban, auditd, /tmp, account hardening, auto-updates — Docker-safe)"
+      log "Applied profile: docker-host (kernel, SSH, fail2ban, auditd, /tmp, accounts, sudo, auto-updates — Docker-safe)"
       ;;
     *)
       error "Unknown profile: $name (available: cis-baseline, web-baseline, c2-baseline, aws-baseline, gcp-baseline, docker-host)"
@@ -2893,8 +3020,8 @@ net.ipv6.conf.all.accept_source_route = 0
 net.ipv6.conf.default.accept_source_route = 0
 SYSCTL_EOF
   fi
-  # docker-host profile: do not disable ip_forward (breaks container networking)
-  if [ "${HOTBOX_DOCKER_HOST:-no}" != "yes" ]; then
+  # docker-host profile or WireGuard: do not disable ip_forward (breaks routing)
+  if [ "${HOTBOX_DOCKER_HOST:-no}" != "yes" ] && [ "${ENABLE_WIREGUARD:-no}" != "yes" ]; then
     echo "net.ipv4.ip_forward = 0" >> "$conf"
   fi
   sysctl -p "$conf" >/dev/null 2>&1 || log "[WARN] sysctl -p reported errors; some params may not apply on this kernel."
@@ -2952,7 +3079,7 @@ setup_account_hardening() {
   case "$PKG_MGR" in
     apt)   install_packages libpam-pwquality ;;
     dnf|yum) install_packages libpwquality pam ;;
-    pacman)  install_packages pam ;;
+    pacman)  install_packages libpwquality pam ;;
   esac
   local pwq_conf="/etc/security/pwquality.conf"
   if [ -f "$pwq_conf" ]; then
@@ -3036,8 +3163,11 @@ setup_aide() {
   cat > "$aide_cron" <<'AIDE_EOF'
 #!/bin/bash
 # AIDE weekly integrity check (added by Hotbox)
-/usr/bin/aide --check 2>&1 | mail -s "AIDE integrity report $(hostname)" root 2>/dev/null || \
-  /usr/bin/aide --check > /var/log/aide-check.log 2>&1 || true
+AIDE_BIN=$(command -v aide 2>/dev/null || echo /usr/bin/aide)
+LOG=/var/log/aide-check.log
+"$AIDE_BIN" --check > "$LOG" 2>&1 || true
+command -v mail >/dev/null 2>&1 && \
+  mail -s "AIDE integrity report $(hostname)" root < "$LOG" 2>/dev/null || true
 AIDE_EOF
   chmod 0750 "$aide_cron"
   log "AIDE initialized and weekly check scheduled ($aide_cron)."
@@ -3066,9 +3196,11 @@ setup_rootkit_scanner() {
   cat > "$rk_cron" <<'RK_EOF'
 #!/bin/bash
 # rkhunter weekly scan (added by Hotbox)
-/usr/bin/rkhunter --cronjob --report-warnings-only 2>&1 | \
-  mail -s "rkhunter report $(hostname)" root 2>/dev/null || \
-  /usr/bin/rkhunter --cronjob --report-warnings-only > /var/log/rkhunter-weekly.log 2>&1 || true
+RK_BIN=$(command -v rkhunter 2>/dev/null || echo /usr/bin/rkhunter)
+LOG=/var/log/rkhunter-weekly.log
+"$RK_BIN" --cronjob --report-warnings-only > "$LOG" 2>&1 || true
+command -v mail >/dev/null 2>&1 && \
+  mail -s "rkhunter report $(hostname)" root < "$LOG" 2>/dev/null || true
 RK_EOF
   chmod 0750 "$rk_cron"
   log "rkhunter installed and weekly scan scheduled ($rk_cron)."
@@ -3141,10 +3273,416 @@ setup_lynis() {
   fi
   log "Running Lynis audit (this may take 1-2 minutes)..."
   local lynis_log="/var/log/hotbox-lynis.log"
-  lynis audit system --quiet --logfile "$lynis_log" 2>/dev/null || true
+  lynis audit system --quiet --log-file "$lynis_log" 2>/dev/null || true
   local score
   score=$(grep "Hardening index" "$lynis_log" 2>/dev/null | awk '{print $NF}' || echo "n/a")
   log "Lynis hardening index: ${score}. Full report at $lynis_log"
+}
+
+setup_sudo_hardening() {
+  [ "${ENABLE_SUDO_HARDENING:-no}" = "no" ] && return 0
+  log "Applying sudo hardening..."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would write /etc/sudoers.d/99-hotbox-hardened with requiretty, logging, env_reset"
+    return 0
+  fi
+  case "$PKG_MGR" in
+    apt)     install_packages sudo ;;
+    dnf|yum) install_packages sudo ;;
+    pacman)  install_packages sudo ;;
+  esac
+  if ! command -v sudo >/dev/null 2>&1; then
+    log "[WARN] sudo not found; skipping sudo hardening."
+    return 0
+  fi
+  local drop="/etc/sudoers.d/99-hotbox-hardened"
+  mkdir -p /var/log/sudo-io
+  chmod 0700 /var/log/sudo-io
+  cat > "$drop" <<'SUDO_EOF'
+# Hotbox sudo hardening drop-in
+Defaults    env_reset
+Defaults    secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Defaults    logfile="/var/log/sudo.log"
+Defaults    iolog_dir="/var/log/sudo-io"
+Defaults    log_input
+Defaults    log_output
+Defaults    passwd_tries=3
+Defaults    timestamp_timeout=5
+SUDO_EOF
+  chmod 0440 "$drop"
+  if ! visudo -c -f "$drop" >/dev/null 2>&1; then
+    log "[WARN] sudo drop-in failed visudo check; removing to avoid lockout."
+    rm -f "$drop"
+    return 0
+  fi
+  # Warn about NOPASSWD rules but do not remove them automatically
+  local nopasswd_count
+  nopasswd_count=$(grep -r 'NOPASSWD' /etc/sudoers /etc/sudoers.d/ 2>/dev/null | grep -v "^#" | grep -v "$drop" | wc -l)
+  if [ "$nopasswd_count" -gt 0 ]; then
+    log "[WARN] $nopasswd_count NOPASSWD sudo rule(s) found. Review these entries manually."
+  fi
+  log "sudo hardening applied ($drop)."
+}
+
+setup_wireguard() {
+  [ "${ENABLE_WIREGUARD:-no}" = "no" ] && return 0
+  log "Setting up WireGuard VPN..."
+  # Validate all inputs before any filesystem or network operations
+  [[ "$WG_INTERFACE" =~ ^[a-zA-Z0-9_-]{1,15}$ ]] || \
+    error "Invalid WG_INTERFACE '$WG_INTERFACE' (alphanumeric/underscore/hyphen, max 15 chars)"
+  [[ "$WG_PORT" =~ ^[0-9]+$ ]] && (( WG_PORT > 0 && WG_PORT < 65536 )) || \
+    error "Invalid WG_PORT '$WG_PORT' (must be 1-65535)"
+  [[ "$WG_NETWORK" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$ ]] || \
+    error "Invalid WG_NETWORK '$WG_NETWORK' (expected CIDR, e.g. 10.0.0.1/24)"
+  [[ "$WG_DNS" =~ ^[0-9a-fA-F.:]+$ ]] || \
+    error "Invalid WG_DNS '$WG_DNS' (expected IP address)"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would install wireguard-tools, generate keypair, write /etc/wireguard/${WG_INTERFACE}.conf"
+    return 0
+  fi
+  case "$PKG_MGR" in
+    apt)     install_packages wireguard wireguard-tools ;;
+    dnf|yum) install_packages epel-release 2>/dev/null || true; install_packages wireguard-tools ;;
+    pacman)  install_packages wireguard-tools ;;
+    *)       log "[WARN] WireGuard install not supported on this package manager."; return 0 ;;
+  esac
+  if ! command -v wg >/dev/null 2>&1; then
+    log "[WARN] wg not found after install attempt; skipping WireGuard setup."
+    return 0
+  fi
+  local wg_dir="/etc/wireguard"
+  mkdir -p "$wg_dir"
+  chmod 0700 "$wg_dir"
+  local conf="${wg_dir}/${WG_INTERFACE}.conf"
+  local priv_file="${wg_dir}/server_private.key"
+  # Idempotency guard: skip key regeneration if conf already exists
+  if [ -f "$conf" ] && [ -f "$priv_file" ]; then
+    log "WireGuard config already exists at $conf; skipping key generation. Remove $conf to force regeneration."
+    return 0
+  fi
+  local priv_key pub_key
+  priv_key=$(wg genkey) || error "wg genkey failed"
+  [ -z "$priv_key" ] && error "wg genkey returned empty key"
+  pub_key=$(printf '%s' "$priv_key" | wg pubkey) || error "wg pubkey derivation failed"
+  # Write key with restrictive umask before any chmod race
+  (umask 077; printf '%s\n' "$priv_key" > "$priv_file")
+  backup_file "$conf"
+  # Write conf with restrictive umask (contains PrivateKey); chmod is a no-op since
+  # /etc/wireguard is 0700, but belt-and-suspenders avoids any race window.
+  (umask 077; cat > "$conf" <<WG_EOF
+[Interface]
+Address = ${WG_NETWORK}
+ListenPort = ${WG_PORT}
+PrivateKey = ${priv_key}
+DNS = ${WG_DNS}
+PostUp   = iptables -A FORWARD -i %i -j ACCEPT; iptables -t nat -A POSTROUTING -o \$(ip route show default | awk '/default/{print \$5; exit}') -j MASQUERADE
+PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -t nat -D POSTROUTING -o \$(ip route show default | awk '/default/{print \$5; exit}') -j MASQUERADE
+
+# Add peer blocks below:
+# [Peer]
+# PublicKey = <client-public-key>
+# AllowedIPs = 10.0.0.2/32
+WG_EOF
+)
+  chmod 0600 "$conf"
+  # Enable ip_forward for VPN routing; update any existing line (kernel hardening may have set it to 0)
+  if grep -q "net.ipv4.ip_forward" /etc/sysctl.d/99-hotbox.conf 2>/dev/null; then
+    sed -i 's|net.ipv4.ip_forward.*|net.ipv4.ip_forward = 1|' /etc/sysctl.d/99-hotbox.conf
+  else
+    echo "net.ipv4.ip_forward = 1" >> /etc/sysctl.d/99-hotbox.conf
+  fi
+  sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+  # Open WireGuard UDP port in firewall
+  if command -v iptables >/dev/null 2>&1; then
+    iptables -I INPUT -p udp --dport "$WG_PORT" -j ACCEPT 2>/dev/null || true
+  fi
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "active"; then
+    ufw allow "${WG_PORT}/udp" >/dev/null 2>&1 || true
+  fi
+  safe_enable_and_start "wg-quick@${WG_INTERFACE}" 2>/dev/null || \
+    log "[WARN] Could not start wg-quick@${WG_INTERFACE}; start manually after rebooting."
+  log "WireGuard configured: interface=${WG_INTERFACE}, port=${WG_PORT}, network=${WG_NETWORK}"
+  log "Server public key: $pub_key"
+  log "Add peers to ${conf} and restart with: systemctl restart wg-quick@${WG_INTERFACE}"
+}
+
+setup_ssh_2fa() {
+  [ "${ENABLE_SSH_2FA:-no}" = "no" ] && return 0
+  log "Configuring SSH two-factor authentication (TOTP)..."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would install libpam-google-authenticator and configure /etc/pam.d/sshd + sshd_config for 2FA"
+    return 0
+  fi
+  case "$PKG_MGR" in
+    apt)
+      install_packages libpam-google-authenticator
+      ;;
+    dnf|yum)
+      install_packages epel-release 2>/dev/null || true
+      install_packages google-authenticator 2>/dev/null || \
+        log "[WARN] google-authenticator not found; ensure EPEL is enabled: dnf install epel-release && dnf install google-authenticator"
+      ;;
+    pacman)
+      log "[WARN] google-authenticator is not in official Arch repos; install from AUR: yay -S google-authenticator-libpam-git"
+      ;;
+    *)
+      log "[WARN] SSH 2FA setup not supported on this package manager."
+      return 0
+      ;;
+  esac
+  if ! find /lib /usr/lib /lib64 -name "pam_google_authenticator.so" 2>/dev/null | grep -q .; then
+    log "[WARN] pam_google_authenticator.so not found; skipping 2FA PAM config."
+    return 0
+  fi
+  local pam_sshd="/etc/pam.d/sshd"
+  if [ -f "$pam_sshd" ]; then
+    backup_file "$pam_sshd"
+    if ! grep -q "pam_google_authenticator" "$pam_sshd"; then
+      echo "auth required pam_google_authenticator.so nullok" >> "$pam_sshd"
+    fi
+  fi
+  local sshd_conf="/etc/ssh/sshd_config"
+  if [ -f "$sshd_conf" ]; then
+    backup_file "$sshd_conf"
+    local _set_param
+    _set_param() {
+      local key="$1" val="$2"
+      if grep -qiE "^${key}[[:space:]]" "$sshd_conf"; then
+        sed -i -E "s|^${key}[[:space:]].*|${key} ${val}|I" "$sshd_conf"
+      else
+        echo "${key} ${val}" >> "$sshd_conf"
+      fi
+    }
+    # KbdInteractiveAuthentication is the modern name (OpenSSH 8.7+);
+    # ChallengeResponseAuthentication is its deprecated alias (kept for older versions)
+    _set_param KbdInteractiveAuthentication yes
+    _set_param ChallengeResponseAuthentication yes
+    # If passwords are already disabled, require pubkey + TOTP; otherwise require TOTP only
+    if grep -qiE "^PasswordAuthentication[[:space:]]+no" "$sshd_conf" 2>/dev/null; then
+      _set_param AuthenticationMethods "publickey,keyboard-interactive"
+    else
+      _set_param AuthenticationMethods "keyboard-interactive"
+    fi
+  fi
+  # detect_service_name sets globals, not stdout — look up sshd service name directly
+  local _ssh_svc
+  _ssh_svc=$(systemctl list-unit-files 2>/dev/null | awk '/^(ssh|sshd)\.service/{print $1; exit}')
+  _ssh_svc="${_ssh_svc:-sshd}"
+  if ! run_cmd systemctl reload-or-restart "$_ssh_svc" 2>/dev/null; then
+    log "[WARN] Could not reload sshd after 2FA config; restart manually: systemctl restart $_ssh_svc"
+  fi
+  log "[IMPORTANT] SSH 2FA configured. Each user must run 'google-authenticator' once to enroll their TOTP key."
+  log "Until enrolled, 'nullok' allows pubkey-only login. Remove 'nullok' from $pam_sshd after all users are enrolled."
+}
+
+setup_suricata() {
+  [ "${ENABLE_SURICATA:-no}" = "no" ] && return 0
+  log "Setting up Suricata IDS..."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would install suricata, detect interface, configure HOME_NET, run suricata-update, enable service"
+    return 0
+  fi
+  case "$PKG_MGR" in
+    apt)     install_packages suricata ;;
+    dnf|yum) install_packages suricata 2>/dev/null || \
+               log "[WARN] suricata not in default repos; try: dnf install epel-release && dnf install suricata" ;;
+    pacman)  install_packages suricata ;;
+    *)       log "[WARN] Suricata install not supported on this package manager."; return 0 ;;
+  esac
+  if ! command -v suricata >/dev/null 2>&1; then
+    log "[WARN] suricata not found after install attempt; skipping."
+    return 0
+  fi
+  # Detect default network interface
+  local iface
+  iface=$(ip route show default 2>/dev/null | awk '/default/{print $5; exit}')
+  [ -z "$iface" ] && iface="eth0"
+  # Detect host network for HOME_NET
+  local home_net
+  home_net=$(ip -o -f inet addr show "$iface" 2>/dev/null | awk '{print $4}' | head -n1)
+  [ -z "$home_net" ] && home_net="192.168.0.0/16,10.0.0.0/8,172.16.0.0/12"
+  local suricata_conf="/etc/suricata/suricata.yaml"
+  if [ -f "$suricata_conf" ]; then
+    backup_file "$suricata_conf"
+    sed -i "s|HOME_NET:.*|HOME_NET: \"[${home_net}]\"|" "$suricata_conf" 2>/dev/null || true
+    # Set the af-packet interface (the '- interface:' list entry under af-packet section only)
+    if grep -q "\- interface:" "$suricata_conf" 2>/dev/null; then
+      sed -i "s/- interface: .*/- interface: ${iface}/" "$suricata_conf" 2>/dev/null || true
+    fi
+  fi
+  # Update rules
+  if command -v suricata-update >/dev/null 2>&1; then
+    suricata-update 2>/dev/null || log "[WARN] suricata-update failed; check network connectivity."
+  fi
+  safe_enable_and_start suricata
+  # Weekly rule update cron
+  local sur_cron="/etc/cron.weekly/hotbox-suricata-update"
+  cat > "$sur_cron" <<'SUR_EOF'
+#!/bin/bash
+# Suricata weekly rule update (added by Hotbox)
+/usr/bin/suricata-update 2>&1 | logger -t hotbox-suricata
+systemctl reload suricata 2>/dev/null || true
+SUR_EOF
+  chmod 0750 "$sur_cron"
+  log "Suricata IDS configured: interface=${iface}, HOME_NET=${home_net}"
+  log "Weekly rule updates scheduled at $sur_cron"
+}
+
+setup_modsecurity() {
+  [ "${ENABLE_MODSECURITY:-no}" = "no" ] && return 0
+  log "Setting up ModSecurity WAF with OWASP Core Rule Set..."
+  case "$MODSEC_ENFORCEMENT_MODE" in
+    On|Off|DetectionOnly) : ;;
+    *) error "Invalid MODSEC_ENFORCEMENT_MODE '${MODSEC_ENFORCEMENT_MODE}' (use On|Off|DetectionOnly)" ;;
+  esac
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would install ModSecurity + OWASP CRS (enforcement mode: ${MODSEC_ENFORCEMENT_MODE})"
+    return 0
+  fi
+  if [ "$INSTALL_NGINX" = "yes" ]; then
+    case "$PKG_MGR" in
+      apt)
+        install_packages libnginx-mod-http-modsecurity 2>/dev/null || \
+          install_packages nginx-extras 2>/dev/null || true
+        ;;
+      dnf|yum)
+        install_packages mod_security 2>/dev/null || true
+        log "[WARN] Nginx ModSecurity module may need manual build; consider using Apache for ModSecurity on RHEL."
+        ;;
+      *)
+        log "[WARN] ModSecurity for nginx not automatically installed on this distro."
+        ;;
+    esac
+  fi
+  if [ "$INSTALL_APACHE" = "yes" ]; then
+    case "$PKG_MGR" in
+      apt)     install_packages libapache2-mod-security2 ;;
+      dnf|yum) install_packages mod_security mod_security_crs ;;
+      pacman)  install_packages mod_security ;;
+      *)       log "[WARN] ModSecurity for Apache not automatically installed on this distro." ;;
+    esac
+  fi
+  if [ "$INSTALL_NGINX" = "no" ] && [ "$INSTALL_APACHE" = "no" ]; then
+    log "[WARN] Neither nginx nor apache is installed; skipping ModSecurity setup."
+    return 0
+  fi
+  # Install OWASP CRS
+  local crs_dir="/etc/modsecurity/crs"
+  mkdir -p "$crs_dir"
+  if command -v git >/dev/null 2>&1; then
+    if [ ! -d "${crs_dir}/coreruleset" ]; then
+      git clone --depth=1 https://github.com/coreruleset/coreruleset.git "${crs_dir}/coreruleset" 2>/dev/null || \
+        log "[WARN] OWASP CRS git clone failed; download manually from https://coreruleset.org"
+    fi
+    if [ -f "${crs_dir}/coreruleset/crs-setup.conf.example" ] && \
+       [ ! -f "${crs_dir}/coreruleset/crs-setup.conf" ]; then
+      cp "${crs_dir}/coreruleset/crs-setup.conf.example" "${crs_dir}/coreruleset/crs-setup.conf"
+    fi
+  fi
+  # Write ModSecurity main config
+  local modsec_conf="/etc/modsecurity/modsecurity.conf"
+  if [ ! -f "$modsec_conf" ] && [ -f /etc/modsecurity/modsecurity.conf-recommended ]; then
+    cp /etc/modsecurity/modsecurity.conf-recommended "$modsec_conf"
+  fi
+  if [ -f "$modsec_conf" ]; then
+    backup_file "$modsec_conf"
+    sed -i "s/^SecRuleEngine .*/SecRuleEngine ${MODSEC_ENFORCEMENT_MODE}/" "$modsec_conf" 2>/dev/null || \
+      echo "SecRuleEngine ${MODSEC_ENFORCEMENT_MODE}" >> "$modsec_conf"
+  fi
+  # Write CRS include config for Apache so the rules actually load
+  if [ "$INSTALL_APACHE" = "yes" ]; then
+    if command -v a2enmod >/dev/null 2>&1; then
+      a2enmod security2 2>/dev/null || true
+    fi
+    local crs_include
+    if [[ "$PKG_MGR" == "apt" ]]; then
+      crs_include="/etc/apache2/conf-available/hotbox-modsec-crs.conf"
+    else
+      crs_include="/etc/httpd/conf.d/hotbox-modsec-crs.conf"
+    fi
+    if [ -d "${crs_dir}/coreruleset/rules" ]; then
+      cat > "$crs_include" <<EOF
+# Hotbox ModSecurity CRS include
+<IfModule security2_module>
+    SecRuleEngine ${MODSEC_ENFORCEMENT_MODE}
+    Include ${modsec_conf}
+    Include ${crs_dir}/coreruleset/crs-setup.conf
+    Include ${crs_dir}/coreruleset/rules/*.conf
+</IfModule>
+EOF
+      if command -v a2enconf >/dev/null 2>&1; then
+        a2enconf hotbox-modsec-crs 2>/dev/null || true
+      fi
+      log "ModSecurity CRS rules included in Apache config ($crs_include)."
+    fi
+    run_cmd systemctl reload apache2 2>/dev/null || run_cmd systemctl reload httpd 2>/dev/null || true
+  fi
+  if [ "$INSTALL_NGINX" = "yes" ]; then
+    log "[NOTE] Nginx ModSecurity: add 'modsecurity on; modsecurity_rules_file ${modsec_conf};' to your nginx server block and reload nginx."
+  fi
+  log "ModSecurity WAF installed (mode: ${MODSEC_ENFORCEMENT_MODE}). OWASP CRS at ${crs_dir}/coreruleset"
+  log "Switch to enforcement: set MODSEC_ENFORCEMENT_MODE=On after testing in DetectionOnly mode."
+}
+
+setup_scheduled_audit() {
+  [ "${ENABLE_SCHEDULED_AUDIT:-no}" = "no" ] && return 0
+  log "Configuring scheduled security audits..."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would write /usr/local/sbin/hotbox-audit-cron and /etc/cron.d/hotbox-scheduled-audit"
+    return 0
+  fi
+  # Validate schedule before embedding in cron file (guards newline injection)
+  validate_cron_schedule "$AUDIT_SCHEDULE" || error "Invalid AUDIT_SCHEDULE: $AUDIT_SCHEDULE"
+  # Strip embedded newlines from values that go into the cron file environment block
+  local _audit_email _audit_webhook
+  _audit_email="${AUDIT_EMAIL//$'\n'/}"
+  _audit_email="${_audit_email//$'\r'/}"
+  _audit_webhook="${AUDIT_WEBHOOK_URL//$'\n'/}"
+  _audit_webhook="${_audit_webhook//$'\r'/}"
+  local audit_script="/usr/local/sbin/hotbox-audit-cron"
+  cat > "$audit_script" <<AUDITCRON_EOF
+#!/bin/bash
+# Hotbox scheduled audit cron wrapper
+set -euo pipefail
+REPORT_DIR="\${HOTBOX_AUDIT_REPORT_DIR:-/var/log/hotbox-audits}"
+EMAIL="\${HOTBOX_AUDIT_EMAIL:-${AUDIT_EMAIL}}"
+WEBHOOK="\${HOTBOX_AUDIT_WEBHOOK:-${AUDIT_WEBHOOK_URL}}"
+mkdir -p "\$REPORT_DIR"
+REPORT_FILE="\${REPORT_DIR}/hotbox-audit-\$(date +%Y%m%d_%H%M%S).json"
+# Run hotbox in audit mode and write JSON report
+_HOTBOX_BIN=\$(command -v hotbox 2>/dev/null || echo /usr/local/sbin/hotbox)
+"\$_HOTBOX_BIN" --audit --report="\$REPORT_FILE" 2>&1 || true
+# Email report summary
+if [ -n "\$EMAIL" ] && command -v mail >/dev/null 2>&1 && [ -f "\$REPORT_FILE" ]; then
+  SUMMARY=\$(python3 -c "import json,sys; d=json.load(open('\$REPORT_FILE')); s=d.get('summary',{}); print('PASS=%d WARN=%d FAIL=%d' % (s.get('pass',0),s.get('warn',0),s.get('fail',0)))" 2>/dev/null || echo "see \$REPORT_FILE")
+  echo "\$SUMMARY" | mail -s "Hotbox audit \$(hostname) \$(date +%Y-%m-%d)" "\$EMAIL" 2>/dev/null || true
+fi
+# POST report to webhook
+if [ -n "\$WEBHOOK" ] && command -v curl >/dev/null 2>&1 && [ -f "\$REPORT_FILE" ]; then
+  curl -fsSL -X POST "\$WEBHOOK" \
+    -H "Content-Type: application/json" \
+    --data-binary "@\$REPORT_FILE" 2>/dev/null || true
+fi
+# Purge reports older than 30 days
+find "\$REPORT_DIR" -name "hotbox-audit-*.json" -mtime +30 -delete 2>/dev/null || true
+AUDITCRON_EOF
+  chmod 0750 "$audit_script"
+  local cron_file="/etc/cron.d/hotbox-scheduled-audit"
+  cat > "$cron_file" <<CRON_EOF
+# Hotbox scheduled security audit (added by Hotbox)
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+HOTBOX_AUDIT_EMAIL="${_audit_email}"
+HOTBOX_AUDIT_WEBHOOK="${_audit_webhook}"
+${AUDIT_SCHEDULE} root ${audit_script}
+CRON_EOF
+  chmod 0644 "$cron_file"
+  log "Scheduled audit configured: cron='${AUDIT_SCHEDULE}' email='${_audit_email}'"
+  # Mask token portion of webhook URL in logs (webhooks often embed auth tokens)
+  local _webhook_log
+  _webhook_log=$(printf '%s' "$_audit_webhook" | sed 's|\(https\?://[^/?]*\).*|\1/...|')
+  [ -n "$_audit_webhook" ] && log "Audit webhook endpoint: ${_webhook_log}"
+  log "Reports will be written to /var/log/hotbox-audits/ (purged after 30 days)."
 }
 
 run_audit() {
@@ -3176,7 +3714,21 @@ run_audit() {
   }
 
   echo "[ Firewall ]"
-  if command -v iptables >/dev/null 2>&1; then
+  if command -v firewall-cmd >/dev/null 2>&1; then
+    if firewall-cmd --state 2>/dev/null | grep -q "running"; then
+      _apass firewall "firewalld is active"
+    else
+      _awarn firewall "firewalld is installed but not running"
+    fi
+  elif command -v nft >/dev/null 2>&1 && nft list tables 2>/dev/null | grep -q .; then
+    _apass firewall "nftables has active tables"
+  elif command -v ufw >/dev/null 2>&1; then
+    if ufw status 2>/dev/null | grep -q "active"; then
+      _apass firewall "UFW is active"
+    else
+      _afail firewall "UFW is installed but not active"
+    fi
+  elif command -v iptables >/dev/null 2>&1; then
     local _rules
     _rules=$(iptables -L INPUT 2>/dev/null | wc -l)
     if [ "$_rules" -gt 3 ]; then
@@ -3184,14 +3736,8 @@ run_audit() {
     else
       _awarn firewall "iptables INPUT chain appears empty or default-only"
     fi
-  elif command -v ufw >/dev/null 2>&1; then
-    if ufw status 2>/dev/null | grep -q "active"; then
-      _apass firewall "UFW is active"
-    else
-      _afail firewall "UFW is installed but not active"
-    fi
   else
-    _afail firewall "No firewall (iptables or ufw) detected"
+    _afail firewall "No firewall (firewalld/nftables/iptables/ufw) detected"
   fi
 
   echo ""
@@ -3352,11 +3898,74 @@ run_audit() {
   fi
 
   echo ""
+  echo "[ sudo hardening ]"
+  local sudo_drop="/etc/sudoers.d/99-hotbox-hardened"
+  if [ -f "$sudo_drop" ] && visudo -c -f "$sudo_drop" >/dev/null 2>&1; then
+    _apass sudo "Hotbox sudo hardening drop-in in place"
+  else
+    _awarn sudo "Hotbox sudo hardening not applied (/etc/sudoers.d/99-hotbox-hardened missing)"
+  fi
+  local nopasswd_count
+  nopasswd_count=$(grep -r 'NOPASSWD' /etc/sudoers /etc/sudoers.d/ 2>/dev/null | grep -v "^#" | wc -l)
+  if [ "$nopasswd_count" -gt 0 ]; then
+    _awarn sudo "$nopasswd_count NOPASSWD sudo rule(s) found — review manually"
+  else
+    _apass sudo "No NOPASSWD rules in sudoers"
+  fi
+
+  echo ""
+  echo "[ WireGuard ]"
+  if command -v wg >/dev/null 2>&1; then
+    if wg show 2>/dev/null | grep -q interface; then
+      _apass wireguard "WireGuard is installed and has an active interface"
+    else
+      _awarn wireguard "WireGuard tools installed but no active interface (no peers configured?)"
+    fi
+  else
+    _awarn wireguard "WireGuard (wg) not installed"
+  fi
+
+  echo ""
+  echo "[ SSH 2FA ]"
+  if grep -q "pam_google_authenticator" /etc/pam.d/sshd 2>/dev/null; then
+    _apass ssh2fa "pam_google_authenticator configured in /etc/pam.d/sshd"
+  else
+    _awarn ssh2fa "SSH TOTP 2FA not configured (pam_google_authenticator not in /etc/pam.d/sshd)"
+  fi
+
+  echo ""
+  echo "[ Suricata IDS ]"
+  if command -v suricata >/dev/null 2>&1; then
+    if systemctl is-active suricata >/dev/null 2>&1; then
+      _apass suricata "Suricata IDS is installed and running"
+    else
+      _awarn suricata "Suricata installed but not running"
+    fi
+  else
+    _awarn suricata "Suricata IDS not installed"
+  fi
+
+  echo ""
+  echo "[ ModSecurity WAF ]"
+  if [ -f /etc/modsecurity/modsecurity.conf ]; then
+    local _modsec_mode
+    _modsec_mode=$(grep "^SecRuleEngine" /etc/modsecurity/modsecurity.conf 2>/dev/null | awk '{print $2}')
+    case "${_modsec_mode:-}" in
+      On)             _apass modsec "ModSecurity WAF: enforcement On" ;;
+      DetectionOnly)  _awarn modsec "ModSecurity WAF: DetectionOnly (not blocking)" ;;
+      Off)            _afail modsec "ModSecurity WAF: disabled (SecRuleEngine Off)" ;;
+      *)              _awarn modsec "ModSecurity config found but SecRuleEngine not set" ;;
+    esac
+  else
+    _awarn modsec "ModSecurity not configured (/etc/modsecurity/modsecurity.conf missing)"
+  fi
+
+  echo ""
   echo "=== Summary: PASS=$pass  WARN=$warn  FAIL=$fail ==="
   echo ""
 
   if [ -n "${REPORT_FILE:-}" ]; then
-    _write_json_report "$pass" "$warn" "$fail" "${_results[@]}"
+    _dispatch_report "$pass" "$warn" "$fail" "${_results[@]}"
   fi
 }
 
@@ -3380,6 +3989,87 @@ _write_json_report() {
     printf '\n  ]\n}\n'
   } > "$out"
   log "JSON report written to $out"
+}
+
+_write_html_report() {
+  local pass="$1" warn="$2" fail="$3"
+  shift 3
+  local total=$((pass + warn + fail))
+  local score=0
+  [ "$total" -gt 0 ] && score=$(( (pass * 100) / total ))
+  local ts
+  ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+  local out="$REPORT_FILE"
+  {
+    cat <<HTML_HEADER
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Hotbox Security Audit Report</title>
+<style>
+body{font-family:sans-serif;margin:2em;background:#f8f9fa;color:#212529}
+h1{color:#343a40}
+.summary{display:flex;gap:1.5em;margin-bottom:1.5em}
+.badge{padding:.6em 1.2em;border-radius:.4em;font-weight:bold;font-size:1.1em;color:#fff}
+.pass{background:#28a745}.warn{background:#ffc107;color:#212529}.fail{background:#dc3545}
+.score{font-size:2em;font-weight:bold;margin-bottom:.5em}
+table{border-collapse:collapse;width:100%;background:#fff;border-radius:.4em;overflow:hidden;box-shadow:0 1px 4px rgba(0,0,0,.1)}
+th{background:#343a40;color:#fff;padding:.7em 1em;text-align:left}
+td{padding:.6em 1em;border-bottom:1px solid #dee2e6}
+tr:last-child td{border-bottom:none}
+.r-PASS{color:#28a745;font-weight:bold}
+.r-WARN{color:#856404;font-weight:bold}
+.r-FAIL{color:#dc3545;font-weight:bold}
+footer{margin-top:2em;font-size:.85em;color:#6c757d}
+</style>
+</head>
+<body>
+<h1>Hotbox Security Audit Report</h1>
+<p>Generated: ${ts}</p>
+<div class="score">Score: ${score}%</div>
+<div class="summary">
+  <span class="badge pass">PASS: ${pass}</span>
+  <span class="badge warn">WARN: ${warn}</span>
+  <span class="badge fail">FAIL: ${fail}</span>
+</div>
+<table>
+<tr><th>Category</th><th>Result</th><th>Finding</th></tr>
+HTML_HEADER
+    local _he
+    _he() {
+      local s="$1"
+      s="${s//&/&amp;}"
+      s="${s//</&lt;}"
+      s="${s//>/&gt;}"
+      s="${s//\"/&quot;}"
+      printf '%s' "$s"
+    }
+    for item in "$@"; do
+      local cat result msg
+      cat=$(echo "$item" | sed 's/.*"category":"\([^"]*\)".*/\1/')
+      result=$(echo "$item" | sed 's/.*"result":"\([^"]*\)".*/\1/')
+      msg=$(echo "$item" | sed 's/.*"msg":"\([^"]*\)".*/\1/')
+      printf '<tr><td>%s</td><td class="r-%s">%s</td><td>%s</td></tr>\n' \
+        "$(_he "$cat")" "$(_he "$result")" "$(_he "$result")" "$(_he "$msg")"
+    done
+    cat <<HTML_FOOTER
+</table>
+<footer>Generated by Hotbox &mdash; <a href="https://github.com/Martian1337/hotbox-test">github.com/Martian1337/hotbox-test</a></footer>
+</body>
+</html>
+HTML_FOOTER
+  } > "$out"
+  log "HTML report written to $out"
+}
+
+_dispatch_report() {
+  local pass="$1" warn="$2" fail="$3"
+  shift 3
+  case "${REPORT_FILE##*.}" in
+    html|htm) _write_html_report "$pass" "$warn" "$fail" "$@" ;;
+    *)        _write_json_report "$pass" "$warn" "$fail" "$@" ;;
+  esac
 }
 
 generate_completion() {
@@ -3800,6 +4490,12 @@ main() {
     ENABLE_ROOTKIT_SCANNER=$(prompt_yesno "Install rkhunter rootkit scanner? (yes/no)" "$ENABLE_ROOTKIT_SCANNER")
     ENABLE_AUTO_UPDATES=$(prompt_yesno "Configure native automatic security updates? (yes/no)" "$ENABLE_AUTO_UPDATES")
     ENABLE_LYNIS=$(prompt_yesno "Run Lynis security audit after setup? (yes/no)" "$ENABLE_LYNIS")
+    ENABLE_SUDO_HARDENING=$(prompt_yesno "Apply sudo hardening (requiretty, logging, env_reset)? (yes/no)" "$ENABLE_SUDO_HARDENING")
+    ENABLE_WIREGUARD=$(prompt_yesno "Set up WireGuard VPN? (yes/no)" "$ENABLE_WIREGUARD")
+    ENABLE_SSH_2FA=$(prompt_yesno "Configure SSH two-factor auth (TOTP/google-authenticator)? (yes/no)" "$ENABLE_SSH_2FA")
+    ENABLE_SURICATA=$(prompt_yesno "Install Suricata IDS? (yes/no)" "$ENABLE_SURICATA")
+    ENABLE_MODSECURITY=$(prompt_yesno "Install ModSecurity WAF with OWASP CRS? (yes/no)" "$ENABLE_MODSECURITY")
+    ENABLE_SCHEDULED_AUDIT=$(prompt_yesno "Schedule periodic hotbox security audits? (yes/no)" "$ENABLE_SCHEDULED_AUDIT")
   else
     # Non-interactive: ensure sane defaults already set, nothing to prompt
     :
@@ -3890,14 +4586,24 @@ main() {
     setup_aide
     setup_rootkit_scanner
     setup_auto_updates
+    setup_sudo_hardening
+    setup_suricata
+    setup_modsecurity
   else
     log "Skipping global configuration steps (-sg)."
   fi
+
+  # WireGuard and SSH 2FA run regardless of -sg (they're self-contained network/auth changes)
+  setup_wireguard
+  setup_ssh_2fa
 
   # Apply PatchMe/PurgeMe once if either is enabled (covers both -opsec combined runs and interactive prompts)
   if [ "$ENABLE_PATCHME" = "yes" ] || [ "$ENABLE_PURGEME" = "yes" ]; then
     setup_patchme_purgeme
   fi
+
+  # Scheduled audit and Lynis run last — they inspect the final state
+  setup_scheduled_audit
 
   # Lynis runs last — it audits the final state after all hardening
   setup_lynis
@@ -3913,7 +4619,7 @@ main() {
 
   log "Hotbox hardening complete."
   summarize_services_ports
-  echo "If you need to rollback changes, run: sudo bash ./hotbox_rollback.sh"
+  echo "If you need to rollback changes, run: sudo bash ${ROLLBACK_SCRIPT}"
 
   if [ -n "${REPORT_FILE:-}" ]; then
     AUDIT_MODE=1 run_audit

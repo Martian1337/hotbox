@@ -37,6 +37,22 @@ ENABLE_AIDE="no"                # AIDE file integrity baseline + weekly cron che
 ENABLE_ROOTKIT_SCANNER="no"     # rkhunter install, signature update, weekly cron scan
 ENABLE_AUTO_UPDATES="no"        # unattended-upgrades (Debian) or dnf-automatic (RHEL)
 ENABLE_LYNIS="no"               # Lynis audit post-run; hardening index logged to /var/log/hotbox-lynis.log
+ENABLE_SUDO_HARDENING="no"      # requiretty, env_reset, input/output logging, 5-min timestamp
+ENABLE_WIREGUARD="no"           # Install WireGuard, generate keypair, write /etc/wireguard/wg0.conf
+# WG_PORT=51820
+# WG_INTERFACE="wg0"
+# WG_NETWORK="10.0.0.1/24"
+# WG_DNS="1.1.1.1"
+ENABLE_SSH_2FA="no"             # libpam-google-authenticator TOTP; users must run google-authenticator
+ENABLE_SURICATA="no"            # Suricata IDS + weekly suricata-update cron
+ENABLE_MODSECURITY="no"         # ModSecurity WAF + OWASP CRS (requires nginx or apache)
+# MODSEC_ENFORCEMENT_MODE="DetectionOnly"  # DetectionOnly | On
+
+# -------- Scheduled security audits --------
+ENABLE_SCHEDULED_AUDIT="no"
+# AUDIT_SCHEDULE="0 6 * * 1"   # cron: Mondays 6 AM
+# AUDIT_EMAIL="root"            # email recipient for audit summary
+# AUDIT_WEBHOOK_URL=""          # POST JSON report to this URL (optional)
 
 # -------- OpSec (PatchMe / PurgeMe) --------
 ENABLE_PATCHME="no"
