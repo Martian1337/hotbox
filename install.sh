@@ -1,7 +1,7 @@
 #!/bin/bash
 # Hotbox installer
 #
-#   curl -fsSL https://raw.githubusercontent.com/Martian1337/hotbox-test/main/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/Martian1337/hotbox/main/install.sh | sudo bash
 #
 # Downloads hotbox.sh to /usr/local/sbin/hotbox, makes it executable, and
 # prints a "you're ready" message. Does NOT run hotbox.sh; that's an
@@ -10,7 +10,7 @@
 
 set -euo pipefail
 
-REPO="${HOTBOX_REPO:-Martian1337/hotbox-test}"
+REPO="${HOTBOX_REPO:-Martian1337/hotbox}"
 REF="${HOTBOX_REF:-main}"
 DEST="${HOTBOX_DEST:-/usr/local/sbin/hotbox}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/${REF}/hotbox.sh"

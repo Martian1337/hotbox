@@ -46,7 +46,7 @@ runs:
         set -euo pipefail
         HOTBOX="${GITHUB_ACTION_PATH}/../../../hotbox.sh"
         if [ ! -f "$HOTBOX" ]; then
-          echo "::error::hotbox.sh not found at $HOTBOX. Make sure you have checked out the hotbox-test repository first."
+          echo "::error::hotbox.sh not found at $HOTBOX. Make sure you have checked out the hotbox repository first."
           exit 1
         fi
 
