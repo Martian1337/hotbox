@@ -10,7 +10,7 @@
 # the knobs you care about here.
 
 # -------- Global --------
-SSH_ALLOWED_IP="0.0.0.0/0"     # Restrict SSH source; set to your jumpbox IP/CIDR
+SSH_ALLOWED_IP="127.0.0.1"     # Restrict SSH source; set to your jumpbox IP/CIDR. NEVER leave as 0.0.0.0/0 in production.
 IPV6_ENABLED="yes"
 FIREWALL_BACKEND="iptables"    # iptables | ufw
 SUMMARY_USE_FQDN="no"
@@ -85,10 +85,23 @@ PATCHME_SCHEDULE="0 3 * * 0"   # cron: Sundays 3 AM
 ENABLE_PURGEME="no"
 PURGEME_SCHEDULE="0 4 * * 0"   # cron: Sundays 4 AM
 
+# -------- Egress filtering DNS allowlist --------
+# EGRESS_DNS_RESOLVERS="1.1.1.1 1.0.0.1 9.9.9.9 149.112.112.112"
+# CLOUD_IMDS_ALLOW_UIDS="0"    # UIDs that may reach 169.254.169.254
+
+# -------- OWASP CRS pin (ModSecurity) --------
+# OWASP_CRS_TAG="v4.7.0"       # git tag or branch to pin the CRS clone
+
+# -------- SSH v6 ACL --------
+# SSH_ALLOWED_IP6=""            # If set, allows IPv6 SSH from this address; else v6 SSH is DROPPED
+
+# -------- Remote syslog --------
+# C2_LOG_REMOTE_PROTO="tcp"     # "tcp" (default, @@ reliable delivery) | "udp" (legacy, insecure)
+
 # -------- C2 (only used when SERVER_MODE is c2 or both) --------
 # SERVER_MODE="c2"            # c2 | web | both — usually set via flag
 C2_PORT=4444
-C2_LOCALONLY="no"
+C2_LOCALONLY="yes"          # bind C2 to loopback only; set "no" to expose (with firewall ACL)
 C2_RANDOMIZE_PORT="no"
 # C2_PORT_MIN=1024
 # C2_PORT_MAX=65535

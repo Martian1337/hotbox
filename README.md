@@ -194,7 +194,7 @@ write_files:
   - path: /etc/hotbox/hotbox.conf
     permissions: '0600'
     content: |
-      SSH_ALLOWED_IP="0.0.0.0/0"
+      SSH_ALLOWED_IP="10.0.0.0/8"    # your jumpbox / management CIDR; NEVER 0.0.0.0/0
       ENABLE_KERNEL_HARDENING="yes"
       ENABLE_ACCOUNT_HARDENING="yes"
       ENABLE_SUDO_HARDENING="yes"

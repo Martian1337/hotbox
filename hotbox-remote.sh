@@ -118,18 +118,31 @@ _run_host() {
 
   echo "${log_prefix} Connecting..."
 
-  # Create remote temp directory via mktemp to avoid predictable PID-based paths
+  # SECURITY: land uploaded files in a ROOT-owned temp directory instead of
+  # /tmp. Between scp completion and `sudo bash`, any process running as the
+  # unprivileged SSH user could race to swap hotbox.sh with a payload —
+  # sudo would then execute the attacker's script as root. Prepare a fresh
+  # root-only dir via sudo mktemp before uploading, then chown after upload.
   local remote_dir
-  remote_dir=$(ssh "${SSH_OPTS[@]}" "${HOTBOX_SSH_USER}@${host}" 'mktemp -d /tmp/hotbox-XXXXXX')
+  remote_dir=$(ssh "${SSH_OPTS[@]}" "${HOTBOX_SSH_USER}@${host}" \
+    'sudo -n mktemp -d /var/tmp/hotbox-XXXXXX 2>/dev/null || mktemp -d /tmp/hotbox-XXXXXX')
   if [ -z "$remote_dir" ]; then
     echo "${log_prefix} FAILED: could not create remote temp dir" >&2
     return 1
   fi
+  # Ensure the target directory is not writable by anyone but root (or the
+  # SSH user, if sudo mktemp fell back).
+  ssh "${SSH_OPTS[@]}" "${HOTBOX_SSH_USER}@${host}" \
+    "sudo -n chmod 0700 '${remote_dir}' 2>/dev/null || chmod 0700 '${remote_dir}'" || true
 
   # Upload hotbox.sh
   scp -q -P "$HOTBOX_SSH_PORT" \
     ${HOTBOX_SSH_KEY:+-i "$HOTBOX_SSH_KEY"} \
     "$HOTBOX_SH" "${HOTBOX_SSH_USER}@${host}:${remote_dir}/hotbox.sh"
+
+  # Immediately reclaim ownership so the SSH user can no longer replace it.
+  ssh "${SSH_OPTS[@]}" "${HOTBOX_SSH_USER}@${host}" \
+    "sudo -n chown root:root '${remote_dir}/hotbox.sh' 2>/dev/null && sudo -n chmod 0700 '${remote_dir}/hotbox.sh' 2>/dev/null" || true
 
   # Upload config if provided
   local config_flag=""
@@ -137,6 +150,8 @@ _run_host() {
     scp -q -P "$HOTBOX_SSH_PORT" \
       ${HOTBOX_SSH_KEY:+-i "$HOTBOX_SSH_KEY"} \
       "$HOTBOX_CONFIG" "${HOTBOX_SSH_USER}@${host}:${remote_dir}/hotbox.conf"
+    ssh "${SSH_OPTS[@]}" "${HOTBOX_SSH_USER}@${host}" \
+      "sudo -n chown root:root '${remote_dir}/hotbox.conf' 2>/dev/null && sudo -n chmod 0600 '${remote_dir}/hotbox.conf' 2>/dev/null" || true
     config_flag="--config=${remote_dir}/hotbox.conf"
   fi
 
@@ -159,7 +174,7 @@ _run_host() {
 
   # Clean up remote working directory
   ssh "${SSH_OPTS[@]}" "${HOTBOX_SSH_USER}@${host}" \
-    "rm -rf '${remote_dir}'" 2>/dev/null || true
+    "sudo -n rm -rf '${remote_dir}' 2>/dev/null || rm -rf '${remote_dir}'" 2>/dev/null || true
 
   if [ "$exit_code" -eq 0 ]; then
     echo "${log_prefix} Done."
