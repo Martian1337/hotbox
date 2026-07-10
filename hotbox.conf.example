@@ -54,6 +54,31 @@ ENABLE_SCHEDULED_AUDIT="no"
 # AUDIT_EMAIL="root"            # email recipient for audit summary
 # AUDIT_WEBHOOK_URL=""          # POST JSON report to this URL (optional)
 
+# -------- Container hardening --------
+ENABLE_CONTAINER_HARDENING="no"  # Harden Docker daemon: icc=false, userns-remap=default, no-new-privileges, log-driver=journald
+
+# -------- Cloud metadata hardening --------
+ENABLE_CLOUD_HARDENING="no"      # Block IMDS (169.254.169.254) for non-root; enforce IMDSv2 on AWS
+# CLOUD_PROVIDER="auto"          # auto | aws | gcp | azure | generic
+
+# -------- NTP/time-sync hardening --------
+ENABLE_NTP_HARDENING="no"        # Install chrony, minsources=2, restrict cmdallow, disable systemd-timesyncd
+
+# -------- DNS security --------
+ENABLE_DNS_SECURITY="no"         # Enable DNS-over-TLS + DNSSEC validation
+# DNS_MODE="stub"                # stub (systemd-resolved DoT) | unbound (local DNSSEC-validating resolver)
+
+# -------- SSH Certificate Authority --------
+ENABLE_SSH_CA="no"               # Create SSH CA, configure TrustedUserCAKeys in sshd; sign keys with hotbox-ssh-sign
+# SSH_CA_DIR="/etc/ssh/ca"       # Directory to store CA private/public keys
+
+# -------- Package integrity --------
+ENABLE_PACKAGE_INTEGRITY="no"    # Enforce GPG signing: AllowUnauthenticated=false (apt) / gpgcheck=1 (dnf) / SigLevel=Required (pacman)
+
+# -------- USB/peripheral control --------
+ENABLE_USB_CONTROL="no"          # Install and configure usbguard
+# USB_POLICY="allow-hid-block-storage"  # allow-hid-block-storage | allow-all | block-all
+
 # -------- OpSec (PatchMe / PurgeMe) --------
 ENABLE_PATCHME="no"
 PATCHME_SCHEDULE="0 3 * * 0"   # cron: Sundays 3 AM

@@ -64,6 +64,19 @@ AUDIT_SCHEDULE=${AUDIT_SCHEDULE:-"0 6 * * 1"}
 AUDIT_WEBHOOK_URL=${AUDIT_WEBHOOK_URL:-""}
 AUDIT_EMAIL=${AUDIT_EMAIL:-"root"}
 
+# New hardening modules (added features)
+ENABLE_CONTAINER_HARDENING=${ENABLE_CONTAINER_HARDENING:-"no"}  # Docker daemon hardening
+ENABLE_CLOUD_HARDENING=${ENABLE_CLOUD_HARDENING:-"no"}          # IMDS block + IMDSv2 enforcement
+CLOUD_PROVIDER=${CLOUD_PROVIDER:-"auto"}                        # auto | aws | gcp | azure | generic
+ENABLE_NTP_HARDENING=${ENABLE_NTP_HARDENING:-"no"}              # Chrony with minsources, restricted cmdallow
+ENABLE_DNS_SECURITY=${ENABLE_DNS_SECURITY:-"no"}                # DoT + DNSSEC via stub or unbound
+DNS_MODE=${DNS_MODE:-"stub"}                                    # stub (systemd-resolved) | unbound
+ENABLE_SSH_CA=${ENABLE_SSH_CA:-"no"}                            # SSH certificate authority (ssh-keygen CA)
+SSH_CA_DIR=${SSH_CA_DIR:-"/etc/ssh/ca"}                         # Path to SSH CA key pair
+ENABLE_PACKAGE_INTEGRITY=${ENABLE_PACKAGE_INTEGRITY:-"no"}      # Enforce package signing (apt/dnf/pacman)
+ENABLE_USB_CONTROL=${ENABLE_USB_CONTROL:-"no"}                  # USBGuard peripheral control
+USB_POLICY=${USB_POLICY:-"allow-hid-block-storage"}             # allow-hid-block-storage | allow-all | block-all
+
 # Audit mode: check current hardening state, no changes
 AUDIT_MODE=${AUDIT_MODE:-0}
 
@@ -856,6 +869,28 @@ prompt_firewall_backend() {
       iptables|ufw) echo "$ans"; return 0 ;;
       *) echo "Choose either 'iptables' or 'ufw'." ;;
     esac
+  done
+}
+
+prompt_choice() {
+  # Usage: prompt_choice <prompt> <default> <opt1> [opt2 ...]
+  local prompt="$1" default="$2"
+  shift 2
+  local opts=("$@")
+  local choices
+  choices=$(IFS="/"; echo "${opts[*]}")
+  local ans
+  while true; do
+    read -rp "$prompt [$choices] [$default]: " ans
+    ans=${ans:-$default}
+    local opt
+    for opt in "${opts[@]}"; do
+      if [ "$ans" = "$opt" ]; then
+        echo "$ans"
+        return 0
+      fi
+    done
+    echo "Choose one of: $choices"
   done
 }
 
@@ -2625,6 +2660,209 @@ setup_c2_dynamic_portfwd() {
 #############################################
 # Post-run summary of services and ports
 #############################################
+print_hardening_summary() {
+  # Emit a structured build-completion table for every module that was configured.
+  # Uses only the flag variables — does not probe the live system (that's run_audit).
+  local _on="[+]" _off="[-]"
+  local _w=22  # label column width
+
+  _hrow() {
+    # _hrow <status> <label> [detail]
+    local icon="$1" label="$2" detail="${3:-}"
+    if [ -n "$detail" ]; then
+      printf "  %s  %-${_w}s  %s\n" "$icon" "$label" "$detail"
+    else
+      printf "  %s  %s\n" "$icon" "$label"
+    fi
+  }
+
+  echo ""
+  echo "╔══════════════════════════════════════════════════════════════╗"
+  printf  "║  %-60s  ║\n" "Hotbox Build Complete — Hardening Status"
+  echo "╚══════════════════════════════════════════════════════════════╝"
+  echo ""
+
+  # ── Core protection ───────────────────────────────────────────────
+  echo "  ── Core Protection ──────────────────────────────────────────"
+  _hrow "$_on"  "Firewall"            "${FIREWALL_BACKEND:-iptables} | IPv6: ${IPV6_ENABLED:-yes}"
+  _hrow "$_on"  "SSH restriction"     "from ${SSH_ALLOWED_IP:-0.0.0.0/0} | port ${SSH_PORT:-22}"
+  _hrow "$_on"  "fail2ban"            "ban ${FAIL2BAN_BANTIME}s | max ${FAIL2BAN_MAXRETRY} retries"
+  if [ "${ENABLE_AUDITD:-no}" = "yes" ]; then
+    _hrow "$_on"  "auditd"            "rules in /etc/audit/rules.d/99-hotbox.rules"
+  else
+    _hrow "$_off" "auditd"            "disabled"
+  fi
+  if [ "${ENABLE_TMP_HARDEN:-no}" = "yes" ]; then
+    _hrow "$_on"  "/tmp hardening"    "noexec,nosuid,nodev"
+  else
+    _hrow "$_off" "/tmp hardening"    "disabled"
+  fi
+  if [ "${ENABLE_BLOCKLISTS:-no}" = "yes" ]; then
+    local _bl_detail=""
+    [ "${ENABLE_SPAMHAUS:-no}" = "yes" ] && _bl_detail+="Spamhaus "
+    [ "${ENABLE_ETBLOCKS:-no}" = "yes" ] && _bl_detail+="EmergingThreats"
+    _hrow "$_on"  "IP blocklists"     "${_bl_detail:-custom}"
+  else
+    _hrow "$_off" "IP blocklists"     "disabled"
+  fi
+  echo ""
+
+  # ── System hardening ──────────────────────────────────────────────
+  echo "  ── System Hardening ─────────────────────────────────────────"
+  if [ "${ENABLE_KERNEL_HARDENING:-no}" = "yes" ]; then
+    _hrow "$_on"  "Kernel sysctl"     "ASLR, syncookies, rp_filter, dmesg_restrict, protected links"
+  else
+    _hrow "$_off" "Kernel sysctl"     "disabled"
+  fi
+  if [ "${ENABLE_MAC:-no}" = "yes" ]; then
+    _hrow "$_on"  "MAC enforcement"   "AppArmor / SELinux (enforcing)"
+  else
+    _hrow "$_off" "MAC enforcement"   "disabled"
+  fi
+  if [ "${ENABLE_ACCOUNT_HARDENING:-no}" = "yes" ]; then
+    _hrow "$_on"  "Account hardening" "pwquality, PASS_MAX_DAYS=90, pam_faillock deny=5"
+  else
+    _hrow "$_off" "Account hardening" "disabled"
+  fi
+  if [ "${ENABLE_AIDE:-no}" = "yes" ]; then
+    _hrow "$_on"  "AIDE (FIM)"        "baseline initialized | weekly integrity check cron"
+  else
+    _hrow "$_off" "AIDE (FIM)"        "disabled"
+  fi
+  if [ "${ENABLE_ROOTKIT_SCANNER:-no}" = "yes" ]; then
+    _hrow "$_on"  "rkhunter"          "installed | weekly scan cron"
+  else
+    _hrow "$_off" "rkhunter"          "disabled"
+  fi
+  if [ "${ENABLE_AUTO_UPDATES:-no}" = "yes" ]; then
+    _hrow "$_on"  "Auto updates"      "unattended-upgrades / dnf-automatic"
+  else
+    _hrow "$_off" "Auto updates"      "disabled"
+  fi
+  if [ "${ENABLE_SUDO_HARDENING:-no}" = "yes" ]; then
+    _hrow "$_on"  "sudo hardening"    "env_reset, I/O logging, timestamp=5m (/etc/sudoers.d/99-hotbox-hardened)"
+  else
+    _hrow "$_off" "sudo hardening"    "disabled"
+  fi
+  if [ "${ENABLE_PACKAGE_INTEGRITY:-no}" = "yes" ]; then
+    case "$PKG_MGR" in
+      apt)     _hrow "$_on" "Package integrity" "AllowUnauthenticated=false, InsecureRepositories=false" ;;
+      dnf|yum) _hrow "$_on" "Package integrity" "gpgcheck=1, localpkg_gpgcheck=1" ;;
+      pacman)  _hrow "$_on" "Package integrity" "SigLevel=Required DatabaseOptional" ;;
+      *)       _hrow "$_on" "Package integrity" "applied" ;;
+    esac
+  else
+    _hrow "$_off" "Package integrity" "disabled"
+  fi
+  echo ""
+
+  # ── Time & Name services ──────────────────────────────────────────
+  echo "  ── Time & Name Services ─────────────────────────────────────"
+  if [ "${ENABLE_NTP_HARDENING:-no}" = "yes" ]; then
+    _hrow "$_on"  "NTP (chrony)"      "minsources=2, makestep, cmdallow=localhost-only"
+  else
+    _hrow "$_off" "NTP (chrony)"      "disabled (system default NTP in use)"
+  fi
+  if [ "${ENABLE_DNS_SECURITY:-no}" = "yes" ]; then
+    case "${DNS_MODE:-stub}" in
+      stub)    _hrow "$_on" "DNS security"  "systemd-resolved: DoT + DNSSEC (Cloudflare/Quad9)" ;;
+      unbound) _hrow "$_on" "DNS security"  "unbound: DNSSEC-validating resolver, DoT upstream, resolv.conf locked" ;;
+      *)       _hrow "$_on" "DNS security"  "mode: ${DNS_MODE:-unknown}" ;;
+    esac
+  else
+    _hrow "$_off" "DNS security"      "disabled (plaintext DNS in use)"
+  fi
+  echo ""
+
+  # ── Network & Auth ────────────────────────────────────────────────
+  echo "  ── Network & Authentication ─────────────────────────────────"
+  if [ "${ENABLE_WIREGUARD:-no}" = "yes" ]; then
+    _hrow "$_on"  "WireGuard VPN"     "interface ${WG_INTERFACE:-wg0} | ${WG_NETWORK:-10.0.0.1/24} | port ${WG_PORT:-51820}"
+  else
+    _hrow "$_off" "WireGuard VPN"     "disabled"
+  fi
+  if [ "${ENABLE_SSH_2FA:-no}" = "yes" ]; then
+    _hrow "$_on"  "SSH 2FA (TOTP)"    "pam_google_authenticator — users must run google-authenticator"
+  else
+    _hrow "$_off" "SSH 2FA (TOTP)"    "disabled"
+  fi
+  if [ "${ENABLE_SSH_CA:-no}" = "yes" ]; then
+    _hrow "$_on"  "SSH CA"            "CA key: ${SSH_CA_DIR:-/etc/ssh/ca}/ca_key | sign: hotbox-ssh-sign <user> <pubkey>"
+  else
+    _hrow "$_off" "SSH CA"            "disabled (authorized_keys auth only)"
+  fi
+  echo ""
+
+  # ── Cloud & Containers ────────────────────────────────────────────
+  echo "  ── Cloud & Containers ───────────────────────────────────────"
+  if [ "${ENABLE_CLOUD_HARDENING:-no}" = "yes" ]; then
+    _hrow "$_on"  "Cloud metadata"    "IMDS blocked for non-root | provider: ${CLOUD_PROVIDER:-auto}"
+  else
+    _hrow "$_off" "Cloud metadata"    "disabled"
+  fi
+  if [ "${ENABLE_CONTAINER_HARDENING:-no}" = "yes" ]; then
+    _hrow "$_on"  "Docker hardening"  "icc=false, userns-remap=default, no-new-privileges, log-driver=journald"
+  else
+    _hrow "$_off" "Docker hardening"  "disabled"
+  fi
+  echo ""
+
+  # ── Intrusion detection & WAF ─────────────────────────────────────
+  echo "  ── Detection & Response ─────────────────────────────────────"
+  if [ "${ENABLE_SURICATA:-no}" = "yes" ]; then
+    _hrow "$_on"  "Suricata IDS"      "community ruleset | weekly suricata-update cron"
+  else
+    _hrow "$_off" "Suricata IDS"      "disabled"
+  fi
+  if [ "${ENABLE_MODSECURITY:-no}" = "yes" ]; then
+    _hrow "$_on"  "ModSecurity WAF"   "OWASP CRS | mode: ${MODSEC_ENFORCEMENT_MODE:-DetectionOnly}"
+  else
+    _hrow "$_off" "ModSecurity WAF"   "disabled"
+  fi
+  if [ "${ENABLE_USB_CONTROL:-no}" = "yes" ]; then
+    _hrow "$_on"  "USB control"       "usbguard | policy: ${USB_POLICY:-allow-hid-block-storage}"
+  else
+    _hrow "$_off" "USB control"       "disabled"
+  fi
+  if [ "${ENABLE_LYNIS:-no}" = "yes" ]; then
+    _hrow "$_on"  "Lynis audit"       "report: /var/log/hotbox-lynis.log"
+  else
+    _hrow "$_off" "Lynis audit"       "disabled"
+  fi
+  if [ "${ENABLE_SCHEDULED_AUDIT:-no}" = "yes" ]; then
+    _hrow "$_on"  "Scheduled audit"   "${AUDIT_SCHEDULE:-0 6 * * 1} | report → ${AUDIT_EMAIL:-root}"
+  else
+    _hrow "$_off" "Scheduled audit"   "disabled"
+  fi
+  echo ""
+
+  # ── OpSec ─────────────────────────────────────────────────────────
+  if [ "${ENABLE_PATCHME:-no}" = "yes" ] || [ "${ENABLE_PURGEME:-no}" = "yes" ]; then
+    echo "  ── OpSec ────────────────────────────────────────────────────"
+    if [ "${ENABLE_PATCHME:-no}" = "yes" ]; then
+      _hrow "$_on"  "PatchMe"         "cron: ${PATCHME_SCHEDULE}"
+    fi
+    if [ "${ENABLE_PURGEME:-no}" = "yes" ]; then
+      _hrow "$_on"  "PurgeMe"         "cron: ${PURGEME_SCHEDULE}"
+    fi
+    echo ""
+  fi
+
+  # ── Web stack (conditionally printed) ────────────────────────────
+  if [[ "${SERVER_MODE:-}" == "web" || "${SERVER_MODE:-}" == "both" ]]; then
+    echo "  ── Web Stack ────────────────────────────────────────────────"
+    [ "${INSTALL_NGINX:-no}"  = "yes" ] && _hrow "$_on" "nginx"  "HTTP + HTTPS"
+    [ "${INSTALL_APACHE:-no}" = "yes" ] && _hrow "$_on" "Apache" "HTTP + HTTPS"
+    echo ""
+  fi
+
+  # ── Legend ────────────────────────────────────────────────────────
+  echo "  [+] applied / enabled    [-] skipped / disabled"
+  echo "  Run 'hotbox --audit' at any time to verify live state."
+  echo "────────────────────────────────────────────────────────────────"
+  echo ""
+}
+
 summarize_services_ports() {
   echo
   echo "================ Hotbox Summary ================"
@@ -3324,6 +3562,434 @@ SUDO_EOF
   log "sudo hardening applied ($drop)."
 }
 
+setup_container_hardening() {
+  [ "${ENABLE_CONTAINER_HARDENING:-no}" = "no" ] && return 0
+  log "Applying container hardening..."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would harden Docker daemon: icc=false, no-new-privileges, userns-remap=default, log-driver=journald"
+    return 0
+  fi
+  if ! command -v docker >/dev/null 2>&1; then
+    log "[WARN] Docker not installed; skipping container hardening."
+    return 0
+  fi
+  local daemon_json="/etc/docker/daemon.json"
+  mkdir -p /etc/docker
+  if [ -f "$daemon_json" ] && command -v python3 >/dev/null 2>&1; then
+    python3 - "$daemon_json" <<'PY_EOF' > "${daemon_json}.hotbox_tmp" && mv "${daemon_json}.hotbox_tmp" "$daemon_json" || true
+import json, sys
+path = sys.argv[1]
+try:
+    with open(path) as f:
+        cfg = json.load(f)
+except Exception:
+    cfg = {}
+cfg.update({
+    "icc": False,
+    "no-new-privileges": True,
+    "userns-remap": "default",
+    "log-driver": "journald",
+    "live-restore": True,
+})
+print(json.dumps(cfg, indent=2))
+PY_EOF
+  else
+    cat > "$daemon_json" <<'DAEMON_EOF'
+{
+  "icc": false,
+  "no-new-privileges": true,
+  "userns-remap": "default",
+  "log-driver": "journald",
+  "live-restore": true
+}
+DAEMON_EOF
+  fi
+  local dropin_dir="/etc/systemd/system/docker.service.d"
+  mkdir -p "$dropin_dir"
+  cat > "$dropin_dir/hotbox-hardened.conf" <<'DROPIN_EOF'
+[Service]
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/docker /etc/docker /run/docker
+DROPIN_EOF
+  systemctl daemon-reload 2>/dev/null || true
+  if systemctl is-active docker >/dev/null 2>&1; then
+    systemctl restart docker 2>/dev/null || log "[WARN] Docker restart failed; review /etc/docker/daemon.json manually."
+  fi
+  log "Container hardening applied (daemon.json + systemd drop-in)."
+}
+
+setup_cloud_hardening() {
+  [ "${ENABLE_CLOUD_HARDENING:-no}" = "no" ] && return 0
+  log "Applying cloud metadata hardening..."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would block 169.254.169.254 for non-root, enforce IMDSv2 on AWS"
+    return 0
+  fi
+  local provider="${CLOUD_PROVIDER:-auto}"
+  if [ "$provider" = "auto" ]; then
+    if curl -fs --max-time 2 -X PUT -H "X-aws-ec2-metadata-token-ttl-seconds: 21600" \
+        http://169.254.169.254/latest/api/token >/dev/null 2>&1; then
+      provider="aws"
+    elif curl -fs --max-time 2 -H "Metadata-Flavor: Google" \
+        http://169.254.169.254/computeMetadata/v1/ >/dev/null 2>&1; then
+      provider="gcp"
+    elif curl -fs --max-time 2 -H "Metadata: true" \
+        "http://169.254.169.254/metadata/instance?api-version=2021-02-01" >/dev/null 2>&1; then
+      provider="azure"
+    else
+      provider="generic"
+    fi
+    log "Detected cloud provider: $provider"
+  fi
+  if command -v iptables >/dev/null 2>&1; then
+    iptables -D OUTPUT -d 169.254.169.254 -m owner ! --uid-owner 0 -j DROP 2>/dev/null || true
+    iptables -I OUTPUT 1 -d 169.254.169.254 -m owner ! --uid-owner 0 -j DROP 2>/dev/null || \
+      log "[WARN] Could not insert IMDS iptables rule (xt_owner module may be missing)."
+    if command -v ip6tables >/dev/null 2>&1; then
+      ip6tables -D OUTPUT -d fe80::/10 -m owner ! --uid-owner 0 -j DROP 2>/dev/null || true
+      ip6tables -I OUTPUT 1 -d fe80::/10 -m owner ! --uid-owner 0 -j DROP 2>/dev/null || true
+    fi
+    if command -v iptables-save >/dev/null 2>&1 && [ -d /etc/iptables ]; then
+      iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+      ip6tables-save > /etc/iptables/rules.v6 2>/dev/null || true
+    fi
+  else
+    log "[WARN] iptables not available; cannot apply IMDS block rules."
+  fi
+  if [ "$provider" = "aws" ] && command -v aws >/dev/null 2>&1; then
+    local _token _instance_id _az _region
+    _token=$(curl -fs --max-time 3 -X PUT -H "X-aws-ec2-metadata-token-ttl-seconds: 21600" \
+      http://169.254.169.254/latest/api/token 2>/dev/null || true)
+    if [ -n "$_token" ]; then
+      _instance_id=$(curl -fs --max-time 3 -H "X-aws-ec2-metadata-token: $_token" \
+        http://169.254.169.254/latest/meta-data/instance-id 2>/dev/null || true)
+      _az=$(curl -fs --max-time 3 -H "X-aws-ec2-metadata-token: $_token" \
+        http://169.254.169.254/latest/meta-data/placement/availability-zone 2>/dev/null || true)
+      _region=$(echo "$_az" | sed 's/[a-z]$//' 2>/dev/null || echo "us-east-1")
+      if [ -n "$_instance_id" ]; then
+        aws ec2 modify-instance-metadata-options \
+          --instance-id "$_instance_id" \
+          --http-tokens required \
+          --http-put-response-hop-limit 1 \
+          --region "$_region" \
+          >/dev/null 2>&1 || log "[WARN] Could not enforce IMDSv2 via AWS CLI; set http-tokens=required manually."
+      fi
+    fi
+  fi
+  log "Cloud metadata hardening applied (provider: ${provider})."
+}
+
+setup_ntp_hardening() {
+  [ "${ENABLE_NTP_HARDENING:-no}" = "no" ] && return 0
+  log "Applying NTP/time-sync hardening..."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would install chrony, write hardened chrony.conf, disable systemd-timesyncd"
+    return 0
+  fi
+  case "$PKG_MGR" in
+    apt)     install_packages chrony ;;
+    dnf|yum) install_packages chrony ;;
+    pacman)  install_packages chrony ;;
+    *)       log "[WARN] Unknown package manager; install chrony manually."; return 0 ;;
+  esac
+  if ! command -v chronyd >/dev/null 2>&1; then
+    log "[WARN] chrony not found after install; skipping NTP hardening."
+    return 0
+  fi
+  systemctl disable --now systemd-timesyncd 2>/dev/null || true
+  local chrony_conf_path
+  if [ -f /etc/chrony/chrony.conf ]; then
+    chrony_conf_path="/etc/chrony/chrony.conf"
+  else
+    chrony_conf_path="/etc/chrony.conf"
+  fi
+  cat > "$chrony_conf_path" <<'CHRONY_EOF'
+# Hotbox hardened chrony configuration
+minsources 2
+
+pool 2.pool.ntp.org iburst maxsources 4
+pool time.cloudflare.com iburst maxsources 2
+
+makestep 1.0 3
+driftfile /var/lib/chrony/drift
+rtcsync
+
+logdir /var/log/chrony
+log measurements statistics tracking
+
+cmdallow 127.0.0.1
+cmdallow ::1
+cmddeny all
+CHRONY_EOF
+  systemctl enable chrony 2>/dev/null || systemctl enable chronyd 2>/dev/null || true
+  systemctl restart chrony 2>/dev/null || systemctl restart chronyd 2>/dev/null || true
+  chronyc makestep 2>/dev/null || true
+  log "NTP hardening applied (chrony, minsources=2, restricted cmdallow)."
+}
+
+setup_dns_security() {
+  [ "${ENABLE_DNS_SECURITY:-no}" = "no" ] && return 0
+  local mode="${DNS_MODE:-stub}"
+  log "Applying DNS security (mode: $mode)..."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would configure DNS security: DNS_MODE=$mode"
+    return 0
+  fi
+  case "$mode" in
+    stub)
+      if ! systemctl list-unit-files systemd-resolved.service >/dev/null 2>&1; then
+        log "[WARN] systemd-resolved not available; consider DNS_MODE=unbound."
+        return 0
+      fi
+      mkdir -p /etc/systemd/resolved.conf.d
+      cat > /etc/systemd/resolved.conf.d/hotbox-dns.conf <<'RESOLVED_EOF'
+[Resolve]
+DNS=1.1.1.1#cloudflare-dns.com 1.0.0.1#cloudflare-dns.com 2606:4700:4700::1111#cloudflare-dns.com
+FallbackDNS=9.9.9.9#dns.quad9.net 149.112.112.112#dns.quad9.net
+DNSSEC=yes
+DNSOverTLS=yes
+Domains=~.
+RESOLVED_EOF
+      systemctl enable systemd-resolved 2>/dev/null || true
+      systemctl restart systemd-resolved 2>/dev/null || true
+      ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf 2>/dev/null || true
+      log "DNS security applied (systemd-resolved DoT + DNSSEC stub resolver)."
+      ;;
+    unbound)
+      case "$PKG_MGR" in
+        apt)     install_packages unbound ;;
+        dnf|yum) install_packages unbound ;;
+        pacman)  install_packages unbound ;;
+        *)       log "[WARN] Cannot install unbound on PKG_MGR=$PKG_MGR."; return 0 ;;
+      esac
+      if ! command -v unbound >/dev/null 2>&1; then
+        log "[WARN] unbound not found after install; skipping."
+        return 0
+      fi
+      mkdir -p /etc/unbound/unbound.conf.d /var/log/unbound
+      chown unbound:unbound /var/log/unbound 2>/dev/null || true
+      cat > /etc/unbound/unbound.conf.d/hotbox-dns.conf <<'UNBOUND_EOF'
+server:
+    interface: 127.0.0.1
+    interface: ::1
+    port: 53
+    access-control: 127.0.0.0/8 allow
+    access-control: ::1 allow
+    access-control: 0.0.0.0/0 refuse
+    access-control: ::/0 refuse
+
+    auto-trust-anchor-file: "/var/lib/unbound/root.key"
+
+    hide-identity: yes
+    hide-version: yes
+
+    harden-glue: yes
+    harden-dnssec-stripped: yes
+    harden-below-nxdomain: yes
+    harden-referral-path: yes
+    use-caps-for-id: yes
+    qname-minimisation: yes
+
+    cache-min-ttl: 3600
+    cache-max-ttl: 86400
+
+    logfile: "/var/log/unbound/unbound.log"
+    log-queries: no
+
+forward-zone:
+    name: "."
+    forward-tls-upstream: yes
+    forward-addr: 1.1.1.1@853#cloudflare-dns.com
+    forward-addr: 1.0.0.1@853#cloudflare-dns.com
+    forward-addr: 9.9.9.9@853#dns.quad9.net
+    forward-addr: 149.112.112.112@853#dns.quad9.net
+UNBOUND_EOF
+      unbound-anchor 2>/dev/null || true
+      systemctl disable --now systemd-resolved 2>/dev/null || true
+      systemctl enable unbound 2>/dev/null || true
+      systemctl restart unbound 2>/dev/null || log "[WARN] unbound restart failed; check config."
+      printf 'nameserver 127.0.0.1\nnameserver ::1\noptions edns0\n' > /etc/resolv.conf
+      chattr +i /etc/resolv.conf 2>/dev/null || true
+      log "DNS security applied (unbound DNSSEC-validating resolver with DoT upstream)."
+      ;;
+    *)
+      log "[WARN] Unknown DNS_MODE='$mode'; valid options: stub, unbound. Skipping."
+      ;;
+  esac
+}
+
+setup_ssh_ca() {
+  [ "${ENABLE_SSH_CA:-no}" = "no" ] && return 0
+  log "Setting up SSH Certificate Authority..."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would create SSH CA at ${SSH_CA_DIR:-/etc/ssh/ca}, configure TrustedUserCAKeys"
+    return 0
+  fi
+  local ca_dir="${SSH_CA_DIR:-/etc/ssh/ca}"
+  local ca_key="$ca_dir/ca_key"
+  local principals_dir="/etc/ssh/auth_principals"
+  local sshd_conf="/etc/ssh/sshd_config"
+  mkdir -p "$ca_dir" "$principals_dir"
+  chmod 0700 "$ca_dir"
+  chmod 0755 "$principals_dir"
+  if [ ! -f "$ca_key" ]; then
+    ssh-keygen -q -t ed25519 -N "" -f "$ca_key" -C "hotbox-ssh-ca-$(hostname -s 2>/dev/null || echo host)" 2>/dev/null || {
+      log "[WARN] SSH CA key generation failed; skipping."
+      return 0
+    }
+    log "SSH CA key generated at $ca_key"
+  else
+    log "SSH CA key already exists at $ca_key; reusing."
+  fi
+  chmod 0600 "$ca_key"
+  chmod 0644 "${ca_key}.pub"
+  local drop_dir="/etc/ssh/sshd_config.d"
+  if [ -d "$drop_dir" ]; then
+    cat > "$drop_dir/99-hotbox-ca.conf" <<SSHCA_EOF
+TrustedUserCAKeys ${ca_key}.pub
+AuthorizedPrincipalsFile ${principals_dir}/%u
+SSHCA_EOF
+  else
+    if grep -q "TrustedUserCAKeys" "$sshd_conf" 2>/dev/null; then
+      sed -i "s|.*TrustedUserCAKeys.*|TrustedUserCAKeys ${ca_key}.pub|" "$sshd_conf"
+    else
+      echo "TrustedUserCAKeys ${ca_key}.pub" >> "$sshd_conf"
+    fi
+    if grep -q "AuthorizedPrincipalsFile" "$sshd_conf" 2>/dev/null; then
+      sed -i "s|.*AuthorizedPrincipalsFile.*|AuthorizedPrincipalsFile ${principals_dir}/%u|" "$sshd_conf"
+    else
+      echo "AuthorizedPrincipalsFile ${principals_dir}/%u" >> "$sshd_conf"
+    fi
+  fi
+  local sign_helper="/usr/local/sbin/hotbox-ssh-sign"
+  cat > "$sign_helper" <<SIGN_EOF
+#!/bin/bash
+# Usage: hotbox-ssh-sign <username> <pubkey_path> [validity]
+set -euo pipefail
+USER_NAME="\${1:?Usage: hotbox-ssh-sign <user> <pubkey> [validity]}"
+PUBKEY="\${2:?Usage: hotbox-ssh-sign <user> <pubkey> [validity]}"
+VALIDITY="\${3:-+365d}"
+CA_KEY="${ca_key}"
+PRINCIPALS_FILE="${principals_dir}/\${USER_NAME}"
+if [ ! -f "\$PRINCIPALS_FILE" ]; then
+  printf '%s\n' "\$USER_NAME" > "\$PRINCIPALS_FILE"
+  echo "Created principals file for \$USER_NAME"
+fi
+ssh-keygen -s "\$CA_KEY" -I "hotbox-\${USER_NAME}-\$(date +%Y%m%d)" \\
+  -n "\$USER_NAME" -V "\$VALIDITY" "\$PUBKEY"
+echo "Certificate issued: \${PUBKEY%.pub}-cert.pub"
+SIGN_EOF
+  chmod 0700 "$sign_helper"
+  if sshd -t >/dev/null 2>&1; then
+    systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null || true
+  else
+    log "[WARN] sshd -t failed after SSH CA config; reverting."
+    rm -f "$drop_dir/99-hotbox-ca.conf" 2>/dev/null || true
+    sed -i '/TrustedUserCAKeys/d;/AuthorizedPrincipalsFile/d' "$sshd_conf" 2>/dev/null || true
+    return 0
+  fi
+  log "SSH CA configured. Sign user keys: hotbox-ssh-sign <user> <pubkey>"
+}
+
+setup_package_integrity() {
+  [ "${ENABLE_PACKAGE_INTEGRITY:-no}" = "no" ] && return 0
+  log "Enforcing package integrity (GPG signature verification)..."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would enforce package signing: AllowUnauthenticated=false (apt) / gpgcheck=1 (dnf) / SigLevel=Required (pacman)"
+    return 0
+  fi
+  case "$PKG_MGR" in
+    apt)
+      cat > /etc/apt/apt.conf.d/99-hotbox-integrity <<'APT_EOF'
+APT::Get::AllowUnauthenticated "false";
+Acquire::AllowInsecureRepositories "false";
+Acquire::AllowDowngradeToInsecureRepositories "false";
+APT_EOF
+      log "apt: AllowUnauthenticated disabled, InsecureRepositories blocked."
+      ;;
+    dnf|yum)
+      local dnf_conf="/etc/dnf/dnf.conf"
+      [ ! -f "$dnf_conf" ] && [ -f /etc/yum.conf ] && dnf_conf="/etc/yum.conf"
+      if [ -f "$dnf_conf" ]; then
+        if grep -q "^gpgcheck" "$dnf_conf" 2>/dev/null; then
+          sed -i 's/^gpgcheck.*/gpgcheck=1/' "$dnf_conf"
+        else
+          echo "gpgcheck=1" >> "$dnf_conf"
+        fi
+        if grep -q "^localpkg_gpgcheck" "$dnf_conf" 2>/dev/null; then
+          sed -i 's/^localpkg_gpgcheck.*/localpkg_gpgcheck=1/' "$dnf_conf"
+        else
+          echo "localpkg_gpgcheck=1" >> "$dnf_conf"
+        fi
+      fi
+      log "dnf/yum: gpgcheck=1 and localpkg_gpgcheck=1 enforced."
+      ;;
+    pacman)
+      local pac_conf="/etc/pacman.conf"
+      if [ -f "$pac_conf" ]; then
+        if grep -q "^SigLevel" "$pac_conf" 2>/dev/null; then
+          sed -i 's/^SigLevel.*/SigLevel = Required DatabaseOptional/' "$pac_conf"
+        else
+          echo "SigLevel = Required DatabaseOptional" >> "$pac_conf"
+        fi
+      fi
+      log "pacman: SigLevel = Required DatabaseOptional enforced."
+      ;;
+    *)
+      log "[WARN] Package integrity hardening not supported for PKG_MGR=$PKG_MGR."
+      ;;
+  esac
+}
+
+setup_usb_control() {
+  [ "${ENABLE_USB_CONTROL:-no}" = "no" ] && return 0
+  log "Setting up USB/peripheral control (usbguard)..."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would install usbguard, generate policy (USB_POLICY=${USB_POLICY:-allow-hid-block-storage})"
+    return 0
+  fi
+  case "$PKG_MGR" in
+    apt)     install_packages usbguard ;;
+    dnf|yum) install_packages usbguard ;;
+    pacman)  install_packages usbguard ;;
+    *)       log "[WARN] usbguard not available for PKG_MGR=$PKG_MGR."; return 0 ;;
+  esac
+  if ! command -v usbguard >/dev/null 2>&1; then
+    log "[WARN] usbguard not found after install; skipping USB control."
+    return 0
+  fi
+  mkdir -p /etc/usbguard
+  local policy="${USB_POLICY:-allow-hid-block-storage}"
+  case "$policy" in
+    allow-hid-block-storage)
+      # Start from currently connected devices; then block mass-storage class (0x08)
+      usbguard generate-policy 2>/dev/null > /etc/usbguard/rules.conf || true
+      if ! grep -qE 'block.*"08"' /etc/usbguard/rules.conf 2>/dev/null; then
+        printf 'block if match-property "bInterfaceClass" "08"\n' >> /etc/usbguard/rules.conf
+      fi
+      log "USB policy: HID/input devices allowed, mass storage blocked."
+      ;;
+    allow-all)
+      usbguard generate-policy 2>/dev/null > /etc/usbguard/rules.conf || true
+      log "USB policy: all currently-connected devices allowed."
+      ;;
+    block-all)
+      printf 'block\n' > /etc/usbguard/rules.conf
+      log "USB policy: block-all (add explicit allow rules via usbguard)."
+      ;;
+    *)
+      log "[WARN] Unknown USB_POLICY='$policy'; valid: allow-hid-block-storage, allow-all, block-all."
+      return 0
+      ;;
+  esac
+  chmod 0600 /etc/usbguard/rules.conf 2>/dev/null || true
+  systemctl enable usbguard 2>/dev/null || true
+  systemctl restart usbguard 2>/dev/null || log "[WARN] usbguard restart failed; check /etc/usbguard/rules.conf."
+  log "USB control active (usbguard, policy: $policy)."
+}
+
 setup_wireguard() {
   [ "${ENABLE_WIREGUARD:-no}" = "no" ] && return 0
   log "Setting up WireGuard VPN..."
@@ -3961,6 +4627,142 @@ run_audit() {
   fi
 
   echo ""
+  echo "[ Container hardening ]"
+  if command -v docker >/dev/null 2>&1; then
+    local _daemon_json="/etc/docker/daemon.json"
+    if [ -f "$_daemon_json" ] && grep -q '"icc".*false' "$_daemon_json" 2>/dev/null; then
+      _apass container "Docker daemon: icc=false configured"
+    else
+      _awarn container "Docker installed but icc=false not set in /etc/docker/daemon.json"
+    fi
+    if [ -f "$_daemon_json" ] && grep -q '"userns-remap"' "$_daemon_json" 2>/dev/null; then
+      _apass container "Docker daemon: userns-remap configured"
+    else
+      _awarn container "Docker userns-remap not configured (privilege escalation risk)"
+    fi
+  else
+    _apass container "Docker not installed (no container hardening needed)"
+  fi
+
+  echo ""
+  echo "[ Cloud metadata hardening ]"
+  if iptables -L OUTPUT 2>/dev/null | grep -q "169.254.169.254"; then
+    _apass cloud "IMDS (169.254.169.254) blocked in iptables OUTPUT"
+  else
+    _awarn cloud "No iptables rule blocking 169.254.169.254 (cloud IMDS accessible to all users)"
+  fi
+
+  echo ""
+  echo "[ NTP hardening ]"
+  if command -v chronyd >/dev/null 2>&1; then
+    if systemctl is-active chrony >/dev/null 2>&1 || systemctl is-active chronyd >/dev/null 2>&1; then
+      _apass ntp "chrony is installed and running"
+    else
+      _awarn ntp "chrony installed but not running"
+    fi
+    local _chrony_conf
+    for _chrony_conf in /etc/chrony/chrony.conf /etc/chrony.conf; do
+      if [ -f "$_chrony_conf" ]; then
+        if grep -q "^minsources" "$_chrony_conf" 2>/dev/null; then
+          _apass ntp "chrony: minsources configured (time source quorum enforced)"
+        else
+          _awarn ntp "chrony: minsources not set (single time source accepted)"
+        fi
+        break
+      fi
+    done
+  else
+    _awarn ntp "chrony not installed (using system default NTP or no NTP)"
+  fi
+
+  echo ""
+  echo "[ DNS security ]"
+  if systemctl is-active systemd-resolved >/dev/null 2>&1; then
+    if [ -f /etc/systemd/resolved.conf.d/hotbox-dns.conf ] && \
+       grep -q "DNSOverTLS=yes" /etc/systemd/resolved.conf.d/hotbox-dns.conf 2>/dev/null; then
+      _apass dns "systemd-resolved: DNS-over-TLS enabled"
+    else
+      _awarn dns "systemd-resolved active but DNS-over-TLS not configured"
+    fi
+    if [ -f /etc/systemd/resolved.conf.d/hotbox-dns.conf ] && \
+       grep -q "DNSSEC=yes" /etc/systemd/resolved.conf.d/hotbox-dns.conf 2>/dev/null; then
+      _apass dns "systemd-resolved: DNSSEC validation enabled"
+    else
+      _awarn dns "systemd-resolved: DNSSEC not enabled"
+    fi
+  elif command -v unbound >/dev/null 2>&1; then
+    if systemctl is-active unbound >/dev/null 2>&1; then
+      _apass dns "unbound DNSSEC-validating resolver is running"
+    else
+      _awarn dns "unbound installed but not running"
+    fi
+  else
+    _awarn dns "No DNS security configured (no DoT/DNSSEC resolver detected)"
+  fi
+
+  echo ""
+  echo "[ SSH Certificate Authority ]"
+  local _sshca_key="${SSH_CA_DIR:-/etc/ssh/ca}/ca_key"
+  if [ -f "${_sshca_key}.pub" ]; then
+    _apass sshca "SSH CA public key present at ${_sshca_key}.pub"
+    if grep -rq "TrustedUserCAKeys" /etc/ssh/sshd_config /etc/ssh/sshd_config.d/ 2>/dev/null; then
+      _apass sshca "TrustedUserCAKeys configured in sshd"
+    else
+      _awarn sshca "SSH CA key exists but TrustedUserCAKeys not set in sshd_config"
+    fi
+  else
+    _awarn sshca "SSH CA not configured (certificate-based auth not available)"
+  fi
+
+  echo ""
+  echo "[ Package integrity ]"
+  case "$PKG_MGR" in
+    apt)
+      if [ -f /etc/apt/apt.conf.d/99-hotbox-integrity ] && \
+         grep -q 'AllowUnauthenticated.*false' /etc/apt/apt.conf.d/99-hotbox-integrity 2>/dev/null; then
+        _apass pkgintegrity "apt: AllowUnauthenticated=false enforced"
+      else
+        _awarn pkgintegrity "apt: AllowUnauthenticated not explicitly disabled"
+      fi
+      ;;
+    dnf|yum)
+      local _dnf_conf="/etc/dnf/dnf.conf"; [ -f /etc/yum.conf ] && ! [ -f "$_dnf_conf" ] && _dnf_conf="/etc/yum.conf"
+      if [ -f "$_dnf_conf" ] && grep -q "^gpgcheck=1" "$_dnf_conf" 2>/dev/null; then
+        _apass pkgintegrity "dnf: gpgcheck=1 enforced in $_dnf_conf"
+      else
+        _awarn pkgintegrity "dnf: gpgcheck=1 not set in $_dnf_conf"
+      fi
+      ;;
+    pacman)
+      if [ -f /etc/pacman.conf ] && grep -qE "^SigLevel\s*=\s*Required" /etc/pacman.conf 2>/dev/null; then
+        _apass pkgintegrity "pacman: SigLevel=Required enforced"
+      else
+        _awarn pkgintegrity "pacman: SigLevel not set to Required"
+      fi
+      ;;
+    *)
+      _awarn pkgintegrity "Package integrity audit not supported for PKG_MGR=$PKG_MGR"
+      ;;
+  esac
+
+  echo ""
+  echo "[ USB/peripheral control ]"
+  if command -v usbguard >/dev/null 2>&1; then
+    if systemctl is-active usbguard >/dev/null 2>&1; then
+      _apass usb "usbguard is installed and running"
+      if [ -f /etc/usbguard/rules.conf ]; then
+        _apass usb "usbguard rules configured at /etc/usbguard/rules.conf"
+      else
+        _awarn usb "usbguard running but no rules.conf found"
+      fi
+    else
+      _awarn usb "usbguard installed but not running"
+    fi
+  else
+    _awarn usb "usbguard not installed (USB devices uncontrolled)"
+  fi
+
+  echo ""
   echo "=== Summary: PASS=$pass  WARN=$warn  FAIL=$fail ==="
   echo ""
 
@@ -4335,6 +5137,7 @@ main() {
       harden_web
     fi
     log "Harden-only mode complete. Exiting."
+    print_hardening_summary
     exit 0
   fi
 
@@ -4496,6 +5299,19 @@ main() {
     ENABLE_SURICATA=$(prompt_yesno "Install Suricata IDS? (yes/no)" "$ENABLE_SURICATA")
     ENABLE_MODSECURITY=$(prompt_yesno "Install ModSecurity WAF with OWASP CRS? (yes/no)" "$ENABLE_MODSECURITY")
     ENABLE_SCHEDULED_AUDIT=$(prompt_yesno "Schedule periodic hotbox security audits? (yes/no)" "$ENABLE_SCHEDULED_AUDIT")
+    ENABLE_CONTAINER_HARDENING=$(prompt_yesno "Harden Docker daemon (icc=false, userns-remap, no-new-privileges)? (yes/no)" "$ENABLE_CONTAINER_HARDENING")
+    ENABLE_CLOUD_HARDENING=$(prompt_yesno "Apply cloud metadata hardening (block IMDS for non-root, IMDSv2)? (yes/no)" "$ENABLE_CLOUD_HARDENING")
+    ENABLE_NTP_HARDENING=$(prompt_yesno "Apply NTP/time-sync hardening (chrony, minsources=2)? (yes/no)" "$ENABLE_NTP_HARDENING")
+    ENABLE_DNS_SECURITY=$(prompt_yesno "Enable DNS security (DoT + DNSSEC via systemd-resolved or unbound)? (yes/no)" "$ENABLE_DNS_SECURITY")
+    if [ "$ENABLE_DNS_SECURITY" = "yes" ]; then
+      DNS_MODE=$(prompt_choice "DNS security mode: stub (systemd-resolved DoT) or unbound (local DNSSEC resolver)?" "stub" "stub" "unbound")
+    fi
+    ENABLE_SSH_CA=$(prompt_yesno "Set up SSH Certificate Authority (ssh-keygen CA + TrustedUserCAKeys)? (yes/no)" "$ENABLE_SSH_CA")
+    ENABLE_PACKAGE_INTEGRITY=$(prompt_yesno "Enforce package signing integrity (apt/dnf/pacman)? (yes/no)" "$ENABLE_PACKAGE_INTEGRITY")
+    ENABLE_USB_CONTROL=$(prompt_yesno "Enable USB/peripheral control (usbguard)? (yes/no)" "$ENABLE_USB_CONTROL")
+    if [ "$ENABLE_USB_CONTROL" = "yes" ]; then
+      USB_POLICY=$(prompt_choice "USB control policy?" "allow-hid-block-storage" "allow-hid-block-storage" "allow-all" "block-all")
+    fi
   else
     # Non-interactive: ensure sane defaults already set, nothing to prompt
     :
@@ -4587,6 +5403,13 @@ main() {
     setup_rootkit_scanner
     setup_auto_updates
     setup_sudo_hardening
+    setup_container_hardening
+    setup_cloud_hardening
+    setup_ntp_hardening
+    setup_dns_security
+    setup_ssh_ca
+    setup_package_integrity
+    setup_usb_control
     setup_suricata
     setup_modsecurity
   else
@@ -4618,6 +5441,7 @@ main() {
   fi
 
   log "Hotbox hardening complete."
+  print_hardening_summary
   summarize_services_ports
   echo "If you need to rollback changes, run: sudo bash ${ROLLBACK_SCRIPT}"
 
