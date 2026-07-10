@@ -194,23 +194,27 @@ check_network() {
 }
 
 wait_for_pkg_mgr() {
-  # Waits for package manager locks to be released
+  # Waits for package manager locks to be released (max ~5 minutes)
   local mgr="$1"
+  local _i=0 _max=100
   case "$mgr" in
     apt)
       while fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || fuser /var/lib/apt/lists/lock >/dev/null 2>&1; do
+        _i=$((_i+1)); [ "$_i" -ge "$_max" ] && { log "[WARN] Timed out waiting for apt locks; proceeding anyway."; break; }
         log "Waiting for apt locks to be released..."
         sleep 3
       done
       ;;
     dnf|yum)
       while pgrep -x yum >/dev/null || pgrep -x dnf >/dev/null; do
+        _i=$((_i+1)); [ "$_i" -ge "$_max" ] && { log "[WARN] Timed out waiting for yum/dnf; proceeding anyway."; break; }
         log "Waiting for yum/dnf to finish..."
         sleep 3
       done
       ;;
     pacman)
       while fuser /var/lib/pacman/db.lck >/dev/null 2>&1; do
+        _i=$((_i+1)); [ "$_i" -ge "$_max" ] && { log "[WARN] Timed out waiting for pacman lock; proceeding anyway."; break; }
         log "Waiting for pacman lock to be released..."
         sleep 3
       done
@@ -674,13 +678,20 @@ enable_and_start_service() {
 
 validate_ip() {
   local ip="$1"
-  # IPv4
-  if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-    for octet in $(echo "$ip" | tr '.' ' '); do
+  # Strip optional CIDR suffix for per-octet validation
+  local bare_ip="${ip%%/*}"
+  local cidr_suffix="${ip#*/}"
+  # IPv4 (bare or with /prefix)
+  if [[ "$bare_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    for octet in $(echo "$bare_ip" | tr '.' ' '); do
       if (( octet < 0 || octet > 255 )); then
         return 1
       fi
     done
+    # Validate CIDR prefix length if present
+    if [ "$bare_ip" != "$ip" ]; then
+      [[ "$cidr_suffix" =~ ^[0-9]+$ ]] && (( cidr_suffix >= 0 && cidr_suffix <= 32 )) || return 1
+    fi
     return 0
   fi
   # IPv6 (robust regex)
@@ -890,7 +901,7 @@ prompt_choice() {
         return 0
       fi
     done
-    echo "Choose one of: $choices"
+    echo "Choose one of: $choices" >&2
   done
 }
 
@@ -1120,14 +1131,29 @@ rm -rf /var/www/html/stagers 2>/dev/null || true
 
 # Destroy ipset sets created by Hotbox blocklists
 if command -v ipset &>/dev/null; then
+  iptables -D INPUT -m set --match-set spamhaus-drop src -j DROP 2>/dev/null || true
+  iptables -D INPUT -m set --match-set et-blocks src -j DROP 2>/dev/null || true
   ipset destroy spamhaus-drop 2>/dev/null || true
   ipset destroy et-blocks 2>/dev/null || true
 fi
 
+# Restore Docker daemon config if backed up
+for _f in "$BACKUP_DIR"/daemon.json*; do
+  [ -e "$_f" ] && cp -a "$_f" /etc/docker/daemon.json && systemctl restart docker 2>/dev/null || true
+done
+
+# Restore chrony config if backed up; unlock resolv.conf first
+chattr -i /etc/resolv.conf 2>/dev/null || true
+for _f in "$BACKUP_DIR"/chrony.conf*; do
+  [ -e "$_f" ] && \
+    { cp -a "$_f" /etc/chrony/chrony.conf 2>/dev/null || cp -a "$_f" /etc/chrony.conf 2>/dev/null || true; } && \
+    { systemctl restart chrony 2>/dev/null || systemctl restart chronyd 2>/dev/null || true; }
+done
+
 echo "Rollback complete."
 EOF
 
-  chmod +x "$ROLLBACK_SCRIPT"
+  chmod 700 "$ROLLBACK_SCRIPT"
   log "Created rollback script at $ROLLBACK_SCRIPT"
 }
 
@@ -1665,7 +1691,7 @@ harden_ssh() {
   log "Applying SSH hardening..."
   local sshd_main="/etc/ssh/sshd_config"
   local dropdir="/etc/ssh/sshd_config.d"
-  local dropfile="$dropdir/99-hotbox-hardening.conf"
+  local dropfile="$dropdir/00-hotbox-hardening.conf"
   # Pre-checks to avoid noisy errors on minimal systems
   if ! command -v sshd >/dev/null 2>&1 && [ ! -f "$sshd_main" ]; then
     log "[WARN] OpenSSH server not detected (sshd not found) and $sshd_main missing; skipping SSH hardening."
@@ -2038,9 +2064,17 @@ apply_ip_blocklists() {
 
     install_packages ipset curl
 
-    # Create ipset sets
+    # Create ipset sets and wire them into iptables INPUT immediately
     run_cmd ipset create spamhaus-drop hash:net -exist
     run_cmd ipset create et-blocks hash:net -exist
+    if [ "$DRY_RUN" -eq 0 ]; then
+      iptables -C INPUT -m set --match-set spamhaus-drop src -j DROP 2>/dev/null || \
+        iptables -I INPUT 1 -m set --match-set spamhaus-drop src -j DROP 2>/dev/null || \
+        log "[WARN] Could not add spamhaus-drop iptables rule (xt_set module missing?)"
+      iptables -C INPUT -m set --match-set et-blocks src -j DROP 2>/dev/null || \
+        iptables -I INPUT 1 -m set --match-set et-blocks src -j DROP 2>/dev/null || \
+        log "[WARN] Could not add et-blocks iptables rule"
+    fi
 
     if [ "$ENABLE_SPAMHAUS" = "yes" ]; then
       log "Downloading Spamhaus DROP list..."
@@ -2051,7 +2085,7 @@ apply_ip_blocklists() {
         local spamhaus_tmp
         spamhaus_tmp=$(mktemp /tmp/spamhaus_XXXXXX.txt)
         trap 'rm -f "$spamhaus_tmp"' RETURN
-        curl -fsSL https://www.spamhaus.org/drop/drop.txt -o "$spamhaus_tmp"
+        curl -fsSL --max-time 30 https://www.spamhaus.org/drop/drop.txt -o "$spamhaus_tmp"
 
         # Validate file has IP addresses
         if ! grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' "$spamhaus_tmp"; then
@@ -2084,7 +2118,7 @@ apply_ip_blocklists() {
         local et_tmp
         et_tmp=$(mktemp /tmp/etblocks_XXXXXX.txt)
         trap 'rm -f "$et_tmp"' RETURN
-        curl -fsSL https://rules.emergingthreats.net/fwrules/emerging-Block-IPs.txt -o "$et_tmp"
+        curl -fsSL --max-time 30 https://rules.emergingthreats.net/fwrules/emerging-Block-IPs.txt -o "$et_tmp"
 
         if ! grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' "$et_tmp"; then
           log "[ERROR] Emerging Threats blocklist download failed or invalid content."
@@ -2686,7 +2720,11 @@ print_hardening_summary() {
   echo "  ── Core Protection ──────────────────────────────────────────"
   _hrow "$_on"  "Firewall"            "${FIREWALL_BACKEND:-iptables} | IPv6: ${IPV6_ENABLED:-yes}"
   _hrow "$_on"  "SSH restriction"     "from ${SSH_ALLOWED_IP:-0.0.0.0/0} | port ${SSH_PORT:-22}"
-  _hrow "$_on"  "fail2ban"            "ban ${FAIL2BAN_BANTIME}s | max ${FAIL2BAN_MAXRETRY} retries"
+  if [ "${SKIP_GLOBALS:-0}" = "0" ]; then
+    _hrow "$_on"  "fail2ban"          "ban ${FAIL2BAN_BANTIME}s | max ${FAIL2BAN_MAXRETRY} retries"
+  else
+    _hrow "$_off" "fail2ban"          "skipped (--harden-only)"
+  fi
   if [ "${ENABLE_AUDITD:-no}" = "yes" ]; then
     _hrow "$_on"  "auditd"            "rules in /etc/audit/rules.d/99-hotbox.rules"
   else
@@ -3575,6 +3613,9 @@ setup_container_hardening() {
   fi
   local daemon_json="/etc/docker/daemon.json"
   mkdir -p /etc/docker
+  [ -f "$daemon_json" ] && backup_file "$daemon_json"
+  # Note: "live-restore" is incompatible with "userns-remap" (Docker refuses to start with both).
+  # Note: "no-new-privileges" is a container runtime option, not a valid daemon.json key.
   if [ -f "$daemon_json" ] && command -v python3 >/dev/null 2>&1; then
     python3 - "$daemon_json" <<'PY_EOF' > "${daemon_json}.hotbox_tmp" && mv "${daemon_json}.hotbox_tmp" "$daemon_json" || true
 import json, sys
@@ -3586,21 +3627,20 @@ except Exception:
     cfg = {}
 cfg.update({
     "icc": False,
-    "no-new-privileges": True,
     "userns-remap": "default",
     "log-driver": "journald",
-    "live-restore": True,
 })
+# Remove keys that conflict with userns-remap
+cfg.pop("live-restore", None)
+cfg.pop("no-new-privileges", None)
 print(json.dumps(cfg, indent=2))
 PY_EOF
   else
     cat > "$daemon_json" <<'DAEMON_EOF'
 {
   "icc": false,
-  "no-new-privileges": true,
   "userns-remap": "default",
-  "log-driver": "journald",
-  "live-restore": true
+  "log-driver": "journald"
 }
 DAEMON_EOF
   fi
@@ -3610,8 +3650,8 @@ DAEMON_EOF
 [Service]
 NoNewPrivileges=yes
 PrivateTmp=yes
-ProtectSystem=strict
-ReadWritePaths=/var/lib/docker /etc/docker /run/docker
+ProtectSystem=full
+ReadWritePaths=/var/lib/docker /etc/docker /run
 DROPIN_EOF
   systemctl daemon-reload 2>/dev/null || true
   if systemctl is-active docker >/dev/null 2>&1; then
@@ -3705,6 +3745,7 @@ setup_ntp_hardening() {
   else
     chrony_conf_path="/etc/chrony.conf"
   fi
+  backup_file "$chrony_conf_path"
   cat > "$chrony_conf_path" <<'CHRONY_EOF'
 # Hotbox hardened chrony configuration
 minsources 2
@@ -3739,7 +3780,7 @@ setup_dns_security() {
   fi
   case "$mode" in
     stub)
-      if ! systemctl list-unit-files systemd-resolved.service >/dev/null 2>&1; then
+      if ! systemctl cat systemd-resolved.service >/dev/null 2>&1; then
         log "[WARN] systemd-resolved not available; consider DNS_MODE=unbound."
         return 0
       fi
@@ -3800,7 +3841,7 @@ server:
 
 forward-zone:
     name: "."
-    forward-tls-upstream: yes
+    forward-ssl-upstream: yes
     forward-addr: 1.1.1.1@853#cloudflare-dns.com
     forward-addr: 1.0.0.1@853#cloudflare-dns.com
     forward-addr: 9.9.9.9@853#dns.quad9.net
@@ -3809,10 +3850,13 @@ UNBOUND_EOF
       unbound-anchor 2>/dev/null || true
       systemctl disable --now systemd-resolved 2>/dev/null || true
       systemctl enable unbound 2>/dev/null || true
-      systemctl restart unbound 2>/dev/null || log "[WARN] unbound restart failed; check config."
-      printf 'nameserver 127.0.0.1\nnameserver ::1\noptions edns0\n' > /etc/resolv.conf
-      chattr +i /etc/resolv.conf 2>/dev/null || true
-      log "DNS security applied (unbound DNSSEC-validating resolver with DoT upstream)."
+      if systemctl restart unbound 2>/dev/null; then
+        printf 'nameserver 127.0.0.1\nnameserver ::1\noptions edns0\n' > /etc/resolv.conf
+        chattr +i /etc/resolv.conf 2>/dev/null || true
+        log "DNS security applied (unbound DNSSEC-validating resolver with DoT upstream)."
+      else
+        log "[WARN] unbound failed to start; /etc/resolv.conf not modified. Run: unbound-checkconf"
+      fi
       ;;
     *)
       log "[WARN] Unknown DNS_MODE='$mode'; valid options: stub, unbound. Skipping."
@@ -3966,8 +4010,8 @@ setup_usb_control() {
     allow-hid-block-storage)
       # Start from currently connected devices; then block mass-storage class (0x08)
       usbguard generate-policy 2>/dev/null > /etc/usbguard/rules.conf || true
-      if ! grep -qE 'block.*"08"' /etc/usbguard/rules.conf 2>/dev/null; then
-        printf 'block if match-property "bInterfaceClass" "08"\n' >> /etc/usbguard/rules.conf
+      if ! grep -qE 'block with-interface match \{ 08:\*:\* \}' /etc/usbguard/rules.conf 2>/dev/null; then
+        printf 'block with-interface match { 08:*:* }\n' >> /etc/usbguard/rules.conf
       fi
       log "USB policy: HID/input devices allowed, mass storage blocked."
       ;;
@@ -4311,8 +4355,8 @@ setup_scheduled_audit() {
 # Hotbox scheduled audit cron wrapper
 set -euo pipefail
 REPORT_DIR="\${HOTBOX_AUDIT_REPORT_DIR:-/var/log/hotbox-audits}"
-EMAIL="\${HOTBOX_AUDIT_EMAIL:-${AUDIT_EMAIL}}"
-WEBHOOK="\${HOTBOX_AUDIT_WEBHOOK:-${AUDIT_WEBHOOK_URL}}"
+EMAIL="\${HOTBOX_AUDIT_EMAIL:-}"
+WEBHOOK="\${HOTBOX_AUDIT_WEBHOOK:-}"
 mkdir -p "\$REPORT_DIR"
 REPORT_FILE="\${REPORT_DIR}/hotbox-audit-\$(date +%Y%m%d_%H%M%S).json"
 # Run hotbox in audit mode and write JSON report
@@ -4421,13 +4465,16 @@ run_audit() {
   echo ""
   echo "[ SSH ]"
   local sshd_conf="/etc/ssh/sshd_config"
+  local sshd_dropdir="/etc/ssh/sshd_config.d"
   if [ -f "$sshd_conf" ]; then
-    if grep -qiE "^PasswordAuthentication[[:space:]]+no" "$sshd_conf"; then
+    if grep -qiE "^PasswordAuthentication[[:space:]]+no" "$sshd_conf" 2>/dev/null || \
+       grep -rqiE "^PasswordAuthentication[[:space:]]+no" "$sshd_dropdir" 2>/dev/null; then
       _apass ssh "PasswordAuthentication disabled"
     else
       _afail ssh "PasswordAuthentication is not explicitly disabled"
     fi
-    if grep -qiE "^PermitRootLogin[[:space:]]+(no|prohibit-password|without-password)" "$sshd_conf"; then
+    if grep -qiE "^PermitRootLogin[[:space:]]+(no|prohibit-password|without-password)" "$sshd_conf" 2>/dev/null || \
+       grep -rqiE "^PermitRootLogin[[:space:]]+(no|prohibit-password|without-password)" "$sshd_dropdir" 2>/dev/null; then
       _apass ssh "PermitRootLogin restricted"
     else
       _awarn ssh "PermitRootLogin is not restricted"
@@ -4468,8 +4515,12 @@ run_audit() {
       *) _afail mac "SELinux: Disabled or unavailable" ;;
     esac
   elif command -v aa-status >/dev/null 2>&1; then
-    if aa-status --enabled 2>/dev/null; then
-      _apass mac "AppArmor: enabled"
+    local _aa_enforce
+    _aa_enforce=$(aa-status 2>/dev/null | grep -c ' profiles are in enforce mode' || echo 0)
+    if [ "${_aa_enforce:-0}" -gt 0 ]; then
+      _apass mac "AppArmor: ${_aa_enforce} profile(s) in enforce mode"
+    elif aa-status --enabled 2>/dev/null; then
+      _awarn mac "AppArmor: loaded but no profiles in enforce mode (complain/disabled only)"
     else
       _awarn mac "AppArmor installed but not enabled"
     fi
@@ -4646,7 +4697,7 @@ run_audit() {
 
   echo ""
   echo "[ Cloud metadata hardening ]"
-  if iptables -L OUTPUT 2>/dev/null | grep -q "169.254.169.254"; then
+  if iptables -n -L OUTPUT 2>/dev/null | grep -q "169.254.169.254"; then
     _apass cloud "IMDS (169.254.169.254) blocked in iptables OUTPUT"
   else
     _awarn cloud "No iptables rule blocking 169.254.169.254 (cloud IMDS accessible to all users)"
