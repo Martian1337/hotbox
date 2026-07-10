@@ -1,6 +1,6 @@
 # Hotbox — Linux Server Hardening Script
 
-[![CI](https://github.com/Martian1337/hotbox-test/actions/workflows/ci.yml/badge.svg)](https://github.com/Martian1337/hotbox-test/actions/workflows/ci.yml)
+[![CI](https://github.com/Martian1337/hotbox/actions/workflows/ci.yml/badge.svg)](https://github.com/Martian1337/hotbox/actions/workflows/ci.yml)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 **Hotbox** is a single-file Bash hardening script for Linux servers. It configures firewalls, SSH hardening, fail2ban, auditd, kernel sysctl hardening, AppArmor/SELinux, account policies, sudo hardening, WireGuard VPN, SSH two-factor auth, Suricata IDS, ModSecurity WAF, file integrity monitoring, rootkit scanning, automatic security updates, and — optionally — a C2 infrastructure layer for authorized red-team engagements. Everything is controlled through flags, environment variables, or a config file; no build step required.
@@ -11,16 +11,16 @@ Tested on: Ubuntu 22.04/24.04 · Debian 12 · Fedora 40 · Rocky Linux 9 · Arch
 
 ```bash
 # Install to /usr/local/sbin/hotbox (no changes to the system yet)
-curl -fsSL https://raw.githubusercontent.com/Martian1337/hotbox-test/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/Martian1337/hotbox/main/install.sh | sudo bash
 
 # Validate environment without making any changes
 sudo hotbox --preflight-only
 
 # Preview what a baseline hardening run would do
-sudo hotbox --profile=cis-baseline --dry-run
+sudo hotbox --profile=secure-baseline --dry-run
 
 # Apply it for real
-sudo hotbox --profile=cis-baseline
+sudo hotbox --profile=secure-baseline
 ```
 
 For automated / non-interactive runs (CI, Ansible, cloud-init), use a config file:
@@ -28,7 +28,7 @@ For automated / non-interactive runs (CI, Ansible, cloud-init), use a config fil
 ```bash
 cp hotbox.conf.example /etc/hotbox/hotbox.conf
 # edit to taste
-sudo hotbox --config=/etc/hotbox/hotbox.conf --profile=cis-baseline
+sudo hotbox --config=/etc/hotbox/hotbox.conf --profile=secure-baseline
 ```
 
 See [`hotbox.conf.example`](hotbox.conf.example) for every available variable.
@@ -96,7 +96,7 @@ Environment overrides (all are also accepted in a `--config` file):
 
 | Profile | Mode | What it enables |
 |---|---|---|
-| `cis-baseline` | web/none | iptables, fail2ban, SSH hardening, auditd, `/tmp` hardening, PatchMe |
+| `secure-baseline` | web/none | iptables, fail2ban, SSH hardening, auditd, `/tmp` hardening, PatchMe |
 | `web-baseline` | web | iptables, Nginx, strong TLS, fail2ban, `/tmp` hardening, PatchMe, SSH + web hardening |
 | `c2-baseline` | c2 | C2 mode on port 4444, localhost-only binding |
 | `aws-baseline` | web/none | Kernel hardening, SSH, fail2ban, auditd, `/tmp`, accounts, sudo, auto-updates, scheduled audit, Lynis |
@@ -194,7 +194,7 @@ write_files:
   - path: /etc/hotbox/hotbox.conf
     permissions: '0600'
     content: |
-      SSH_ALLOWED_IP="0.0.0.0/0"
+      SSH_ALLOWED_IP="10.0.0.0/8"    # your jumpbox / management CIDR; NEVER 0.0.0.0/0
       ENABLE_KERNEL_HARDENING="yes"
       ENABLE_ACCOUNT_HARDENING="yes"
       ENABLE_SUDO_HARDENING="yes"
@@ -203,7 +203,7 @@ write_files:
       AUDIT_EMAIL="ops@example.com"
 
 runcmd:
-  - curl -fsSL https://raw.githubusercontent.com/Martian1337/hotbox-test/main/install.sh | bash
+  - curl -fsSL https://raw.githubusercontent.com/Martian1337/hotbox/main/install.sh | bash
   - hotbox --config=/etc/hotbox/hotbox.conf --profile=aws-baseline
 ```
 
@@ -211,7 +211,7 @@ AWS EC2 `UserData` example (shell):
 
 ```bash
 #!/bin/bash
-curl -fsSL https://raw.githubusercontent.com/Martian1337/hotbox-test/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Martian1337/hotbox/main/install.sh | bash
 ENABLE_KERNEL_HARDENING=yes ENABLE_ACCOUNT_HARDENING=yes ENABLE_SUDO_HARDENING=yes \
   ENABLE_AUTO_UPDATES=yes hotbox --profile=aws-baseline
 ```
@@ -383,7 +383,7 @@ sudo hotbox --generate-completion > /usr/share/zsh/site-functions/_hotbox
 - Suitable for ingestion by log aggregators (Loki, Splunk, etc.).
 
 ```bash
-sudo hotbox --profile=cis-baseline --log-format=json 2>&1 | tee /var/log/hotbox-run.json
+sudo hotbox --profile=secure-baseline --log-format=json 2>&1 | tee /var/log/hotbox-run.json
 ```
 
 </details>
@@ -466,7 +466,7 @@ sudo hotbox --harden=web
 sudo hotbox --harden
 
 # CI-safe dry run with JSON output
-sudo hotbox --profile=cis-baseline --dry-run --log-format=json
+sudo hotbox --profile=secure-baseline --dry-run --log-format=json
 
 # Cloud / container profiles
 sudo hotbox --profile=aws-baseline
@@ -600,6 +600,6 @@ The CI pipeline runs on every push and pull request:
    - Rocky Linux 9
    - Arch Linux
 
-Each smoke test exercises: `--help`, `--c2-persist`, `--dry-run --c2-persist`, `--harden=ssh --dry-run`, `--profile=cis-baseline --preflight-only`, config file sourcing, and `--log-format=json`.
+Each smoke test exercises: `--help`, `--c2-persist`, `--dry-run --c2-persist`, `--harden=ssh --dry-run`, `--profile=secure-baseline --preflight-only`, config file sourcing, and `--log-format=json`.
 
 </details>
