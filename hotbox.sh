@@ -2660,6 +2660,209 @@ setup_c2_dynamic_portfwd() {
 #############################################
 # Post-run summary of services and ports
 #############################################
+print_hardening_summary() {
+  # Emit a structured build-completion table for every module that was configured.
+  # Uses only the flag variables — does not probe the live system (that's run_audit).
+  local _on="[+]" _off="[-]"
+  local _w=22  # label column width
+
+  _hrow() {
+    # _hrow <status> <label> [detail]
+    local icon="$1" label="$2" detail="${3:-}"
+    if [ -n "$detail" ]; then
+      printf "  %s  %-${_w}s  %s\n" "$icon" "$label" "$detail"
+    else
+      printf "  %s  %s\n" "$icon" "$label"
+    fi
+  }
+
+  echo ""
+  echo "╔══════════════════════════════════════════════════════════════╗"
+  printf  "║  %-60s  ║\n" "Hotbox Build Complete — Hardening Status"
+  echo "╚══════════════════════════════════════════════════════════════╝"
+  echo ""
+
+  # ── Core protection ───────────────────────────────────────────────
+  echo "  ── Core Protection ──────────────────────────────────────────"
+  _hrow "$_on"  "Firewall"            "${FIREWALL_BACKEND:-iptables} | IPv6: ${IPV6_ENABLED:-yes}"
+  _hrow "$_on"  "SSH restriction"     "from ${SSH_ALLOWED_IP:-0.0.0.0/0} | port ${SSH_PORT:-22}"
+  _hrow "$_on"  "fail2ban"            "ban ${FAIL2BAN_BANTIME}s | max ${FAIL2BAN_MAXRETRY} retries"
+  if [ "${ENABLE_AUDITD:-no}" = "yes" ]; then
+    _hrow "$_on"  "auditd"            "rules in /etc/audit/rules.d/99-hotbox.rules"
+  else
+    _hrow "$_off" "auditd"            "disabled"
+  fi
+  if [ "${ENABLE_TMP_HARDEN:-no}" = "yes" ]; then
+    _hrow "$_on"  "/tmp hardening"    "noexec,nosuid,nodev"
+  else
+    _hrow "$_off" "/tmp hardening"    "disabled"
+  fi
+  if [ "${ENABLE_BLOCKLISTS:-no}" = "yes" ]; then
+    local _bl_detail=""
+    [ "${ENABLE_SPAMHAUS:-no}" = "yes" ] && _bl_detail+="Spamhaus "
+    [ "${ENABLE_ETBLOCKS:-no}" = "yes" ] && _bl_detail+="EmergingThreats"
+    _hrow "$_on"  "IP blocklists"     "${_bl_detail:-custom}"
+  else
+    _hrow "$_off" "IP blocklists"     "disabled"
+  fi
+  echo ""
+
+  # ── System hardening ──────────────────────────────────────────────
+  echo "  ── System Hardening ─────────────────────────────────────────"
+  if [ "${ENABLE_KERNEL_HARDENING:-no}" = "yes" ]; then
+    _hrow "$_on"  "Kernel sysctl"     "ASLR, syncookies, rp_filter, dmesg_restrict, protected links"
+  else
+    _hrow "$_off" "Kernel sysctl"     "disabled"
+  fi
+  if [ "${ENABLE_MAC:-no}" = "yes" ]; then
+    _hrow "$_on"  "MAC enforcement"   "AppArmor / SELinux (enforcing)"
+  else
+    _hrow "$_off" "MAC enforcement"   "disabled"
+  fi
+  if [ "${ENABLE_ACCOUNT_HARDENING:-no}" = "yes" ]; then
+    _hrow "$_on"  "Account hardening" "pwquality, PASS_MAX_DAYS=90, pam_faillock deny=5"
+  else
+    _hrow "$_off" "Account hardening" "disabled"
+  fi
+  if [ "${ENABLE_AIDE:-no}" = "yes" ]; then
+    _hrow "$_on"  "AIDE (FIM)"        "baseline initialized | weekly integrity check cron"
+  else
+    _hrow "$_off" "AIDE (FIM)"        "disabled"
+  fi
+  if [ "${ENABLE_ROOTKIT_SCANNER:-no}" = "yes" ]; then
+    _hrow "$_on"  "rkhunter"          "installed | weekly scan cron"
+  else
+    _hrow "$_off" "rkhunter"          "disabled"
+  fi
+  if [ "${ENABLE_AUTO_UPDATES:-no}" = "yes" ]; then
+    _hrow "$_on"  "Auto updates"      "unattended-upgrades / dnf-automatic"
+  else
+    _hrow "$_off" "Auto updates"      "disabled"
+  fi
+  if [ "${ENABLE_SUDO_HARDENING:-no}" = "yes" ]; then
+    _hrow "$_on"  "sudo hardening"    "env_reset, I/O logging, timestamp=5m (/etc/sudoers.d/99-hotbox-hardened)"
+  else
+    _hrow "$_off" "sudo hardening"    "disabled"
+  fi
+  if [ "${ENABLE_PACKAGE_INTEGRITY:-no}" = "yes" ]; then
+    case "$PKG_MGR" in
+      apt)     _hrow "$_on" "Package integrity" "AllowUnauthenticated=false, InsecureRepositories=false" ;;
+      dnf|yum) _hrow "$_on" "Package integrity" "gpgcheck=1, localpkg_gpgcheck=1" ;;
+      pacman)  _hrow "$_on" "Package integrity" "SigLevel=Required DatabaseOptional" ;;
+      *)       _hrow "$_on" "Package integrity" "applied" ;;
+    esac
+  else
+    _hrow "$_off" "Package integrity" "disabled"
+  fi
+  echo ""
+
+  # ── Time & Name services ──────────────────────────────────────────
+  echo "  ── Time & Name Services ─────────────────────────────────────"
+  if [ "${ENABLE_NTP_HARDENING:-no}" = "yes" ]; then
+    _hrow "$_on"  "NTP (chrony)"      "minsources=2, makestep, cmdallow=localhost-only"
+  else
+    _hrow "$_off" "NTP (chrony)"      "disabled (system default NTP in use)"
+  fi
+  if [ "${ENABLE_DNS_SECURITY:-no}" = "yes" ]; then
+    case "${DNS_MODE:-stub}" in
+      stub)    _hrow "$_on" "DNS security"  "systemd-resolved: DoT + DNSSEC (Cloudflare/Quad9)" ;;
+      unbound) _hrow "$_on" "DNS security"  "unbound: DNSSEC-validating resolver, DoT upstream, resolv.conf locked" ;;
+      *)       _hrow "$_on" "DNS security"  "mode: ${DNS_MODE:-unknown}" ;;
+    esac
+  else
+    _hrow "$_off" "DNS security"      "disabled (plaintext DNS in use)"
+  fi
+  echo ""
+
+  # ── Network & Auth ────────────────────────────────────────────────
+  echo "  ── Network & Authentication ─────────────────────────────────"
+  if [ "${ENABLE_WIREGUARD:-no}" = "yes" ]; then
+    _hrow "$_on"  "WireGuard VPN"     "interface ${WG_INTERFACE:-wg0} | ${WG_NETWORK:-10.0.0.1/24} | port ${WG_PORT:-51820}"
+  else
+    _hrow "$_off" "WireGuard VPN"     "disabled"
+  fi
+  if [ "${ENABLE_SSH_2FA:-no}" = "yes" ]; then
+    _hrow "$_on"  "SSH 2FA (TOTP)"    "pam_google_authenticator — users must run google-authenticator"
+  else
+    _hrow "$_off" "SSH 2FA (TOTP)"    "disabled"
+  fi
+  if [ "${ENABLE_SSH_CA:-no}" = "yes" ]; then
+    _hrow "$_on"  "SSH CA"            "CA key: ${SSH_CA_DIR:-/etc/ssh/ca}/ca_key | sign: hotbox-ssh-sign <user> <pubkey>"
+  else
+    _hrow "$_off" "SSH CA"            "disabled (authorized_keys auth only)"
+  fi
+  echo ""
+
+  # ── Cloud & Containers ────────────────────────────────────────────
+  echo "  ── Cloud & Containers ───────────────────────────────────────"
+  if [ "${ENABLE_CLOUD_HARDENING:-no}" = "yes" ]; then
+    _hrow "$_on"  "Cloud metadata"    "IMDS blocked for non-root | provider: ${CLOUD_PROVIDER:-auto}"
+  else
+    _hrow "$_off" "Cloud metadata"    "disabled"
+  fi
+  if [ "${ENABLE_CONTAINER_HARDENING:-no}" = "yes" ]; then
+    _hrow "$_on"  "Docker hardening"  "icc=false, userns-remap=default, no-new-privileges, log-driver=journald"
+  else
+    _hrow "$_off" "Docker hardening"  "disabled"
+  fi
+  echo ""
+
+  # ── Intrusion detection & WAF ─────────────────────────────────────
+  echo "  ── Detection & Response ─────────────────────────────────────"
+  if [ "${ENABLE_SURICATA:-no}" = "yes" ]; then
+    _hrow "$_on"  "Suricata IDS"      "community ruleset | weekly suricata-update cron"
+  else
+    _hrow "$_off" "Suricata IDS"      "disabled"
+  fi
+  if [ "${ENABLE_MODSECURITY:-no}" = "yes" ]; then
+    _hrow "$_on"  "ModSecurity WAF"   "OWASP CRS | mode: ${MODSEC_ENFORCEMENT_MODE:-DetectionOnly}"
+  else
+    _hrow "$_off" "ModSecurity WAF"   "disabled"
+  fi
+  if [ "${ENABLE_USB_CONTROL:-no}" = "yes" ]; then
+    _hrow "$_on"  "USB control"       "usbguard | policy: ${USB_POLICY:-allow-hid-block-storage}"
+  else
+    _hrow "$_off" "USB control"       "disabled"
+  fi
+  if [ "${ENABLE_LYNIS:-no}" = "yes" ]; then
+    _hrow "$_on"  "Lynis audit"       "report: /var/log/hotbox-lynis.log"
+  else
+    _hrow "$_off" "Lynis audit"       "disabled"
+  fi
+  if [ "${ENABLE_SCHEDULED_AUDIT:-no}" = "yes" ]; then
+    _hrow "$_on"  "Scheduled audit"   "${AUDIT_SCHEDULE:-0 6 * * 1} | report → ${AUDIT_EMAIL:-root}"
+  else
+    _hrow "$_off" "Scheduled audit"   "disabled"
+  fi
+  echo ""
+
+  # ── OpSec ─────────────────────────────────────────────────────────
+  if [ "${ENABLE_PATCHME:-no}" = "yes" ] || [ "${ENABLE_PURGEME:-no}" = "yes" ]; then
+    echo "  ── OpSec ────────────────────────────────────────────────────"
+    if [ "${ENABLE_PATCHME:-no}" = "yes" ]; then
+      _hrow "$_on"  "PatchMe"         "cron: ${PATCHME_SCHEDULE}"
+    fi
+    if [ "${ENABLE_PURGEME:-no}" = "yes" ]; then
+      _hrow "$_on"  "PurgeMe"         "cron: ${PURGEME_SCHEDULE}"
+    fi
+    echo ""
+  fi
+
+  # ── Web stack (conditionally printed) ────────────────────────────
+  if [[ "${SERVER_MODE:-}" == "web" || "${SERVER_MODE:-}" == "both" ]]; then
+    echo "  ── Web Stack ────────────────────────────────────────────────"
+    [ "${INSTALL_NGINX:-no}"  = "yes" ] && _hrow "$_on" "nginx"  "HTTP + HTTPS"
+    [ "${INSTALL_APACHE:-no}" = "yes" ] && _hrow "$_on" "Apache" "HTTP + HTTPS"
+    echo ""
+  fi
+
+  # ── Legend ────────────────────────────────────────────────────────
+  echo "  [+] applied / enabled    [-] skipped / disabled"
+  echo "  Run 'hotbox --audit' at any time to verify live state."
+  echo "────────────────────────────────────────────────────────────────"
+  echo ""
+}
+
 summarize_services_ports() {
   echo
   echo "================ Hotbox Summary ================"
@@ -4934,6 +5137,7 @@ main() {
       harden_web
     fi
     log "Harden-only mode complete. Exiting."
+    print_hardening_summary
     exit 0
   fi
 
@@ -5237,6 +5441,7 @@ main() {
   fi
 
   log "Hotbox hardening complete."
+  print_hardening_summary
   summarize_services_ports
   echo "If you need to rollback changes, run: sudo bash ${ROLLBACK_SCRIPT}"
 
