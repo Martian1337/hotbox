@@ -3,7 +3,7 @@ description: 'Run hotbox hardening on the current runner. Useful for self-hosted
 
 inputs:
   profile:
-    description: 'Named profile to apply (cis-baseline, web-baseline, aws-baseline, gcp-baseline, docker-host). Leave blank to use flag-based config.'
+    description: 'Named profile to apply (secure-baseline, web-baseline, aws-baseline, gcp-baseline, docker-host). Leave blank to use flag-based config.'
     required: false
     default: ''
   flags:
@@ -42,37 +42,61 @@ runs:
     - name: Run hotbox hardening
       id: harden
       shell: bash
+      # Route every action input through env vars, NEVER interpolate ${{ }} into
+      # the run: body. Direct interpolation is a classic GitHub Actions script
+      # injection: any workflow that feeds PR title/body/comments/branch names
+      # into these inputs would get arbitrary code execution as the runner.
+      env:
+        INPUT_PROFILE: ${{ inputs.profile }}
+        INPUT_CONFIG_FILE: ${{ inputs.config-file }}
+        INPUT_ENABLE_REDTEAM: ${{ inputs.enable-redteam }}
+        INPUT_AUDIT_REPORT: ${{ inputs.audit-report }}
+        INPUT_FLAGS: ${{ inputs.flags }}
       run: |
         set -euo pipefail
         HOTBOX="${GITHUB_ACTION_PATH}/../../../hotbox.sh"
         if [ ! -f "$HOTBOX" ]; then
-          echo "::error::hotbox.sh not found at $HOTBOX. Make sure you have checked out the hotbox-test repository first."
+          echo "::error::hotbox.sh not found at $HOTBOX. Make sure you have checked out the hotbox repository first."
           exit 1
+        fi
+
+        # Allowlist inputs to defend against actor-supplied metacharacters.
+        _validate_alnum() {
+          local val="$1" name="$2"
+          if [[ ! "$val" =~ ^[a-zA-Z0-9._/=+@:-]*$ ]]; then
+            echo "::error::Input $name contains disallowed characters"; exit 1
+          fi
+        }
+        _validate_alnum "$INPUT_PROFILE"       "profile"
+        _validate_alnum "$INPUT_CONFIG_FILE"   "config-file"
+        _validate_alnum "$INPUT_AUDIT_REPORT"  "audit-report"
+        # Flags allow spaces + additional shell-safe chars only
+        if [[ -n "$INPUT_FLAGS" && ! "$INPUT_FLAGS" =~ ^[a-zA-Z0-9._/=+@: -]*$ ]]; then
+          echo "::error::Input flags contains disallowed characters"; exit 1
         fi
 
         HOTBOX_ARGS=()
 
-        if [ -n "${{ inputs.profile }}" ]; then
-          HOTBOX_ARGS+=(--profile="${{ inputs.profile }}")
+        if [ -n "$INPUT_PROFILE" ]; then
+          HOTBOX_ARGS+=(--profile="$INPUT_PROFILE")
         fi
 
-        if [ -n "${{ inputs.config-file }}" ]; then
-          HOTBOX_ARGS+=(--config="${GITHUB_WORKSPACE}/${{ inputs.config-file }}")
+        if [ -n "$INPUT_CONFIG_FILE" ]; then
+          HOTBOX_ARGS+=(--config="${GITHUB_WORKSPACE}/${INPUT_CONFIG_FILE}")
         fi
 
-        if [ "${{ inputs.enable-redteam }}" = "true" ]; then
+        if [ "$INPUT_ENABLE_REDTEAM" = "true" ]; then
           HOTBOX_ARGS+=(--enable-redteam)
         fi
 
         REPORT_PATH=""
-        if [ -n "${{ inputs.audit-report }}" ]; then
-          REPORT_PATH="${GITHUB_WORKSPACE}/${{ inputs.audit-report }}"
+        if [ -n "$INPUT_AUDIT_REPORT" ]; then
+          REPORT_PATH="${GITHUB_WORKSPACE}/${INPUT_AUDIT_REPORT}"
           HOTBOX_ARGS+=(--report="$REPORT_PATH")
         fi
 
-        # Append free-form flags last so they can override profile defaults
-        if [ -n "${{ inputs.flags }}" ]; then
-          read -ra _extra <<< "${{ inputs.flags }}"
+        if [ -n "$INPUT_FLAGS" ]; then
+          read -ra _extra <<< "$INPUT_FLAGS"
           HOTBOX_ARGS+=("${_extra[@]}")
         fi
 

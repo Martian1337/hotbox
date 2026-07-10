@@ -5,7 +5,8 @@
 # Usage: sudo ./hotbox.sh [flags]
 
 
-SSH_ALLOWED_IP="0.0.0.0/0"
+SSH_ALLOWED_IP="127.0.0.1"
+SSH_ALLOWED_IP6=""
 IPV6_ENABLED="yes"
 FIREWALL_BACKEND="iptables"
 INSTALL_NGINX="no"
@@ -24,10 +25,39 @@ PURGEME_SCHEDULE="0 4 * * 0"   # Sundays 4AM
 SUMMARY_USE_FQDN="no"
 APACHE_MOVED_TO_8080="no"
 
-# Defaults for runtime files and flags
-LOGFILE="${LOGFILE:-./hotbox.log}"
+# Defaults for runtime files and flags.
+# LOGFILE is fixed to /var/log by default so log lines cannot follow an
+# attacker-planted symlink in the CWD. If the caller overrides LOGFILE they
+# accept responsibility for its path.
+LOGFILE="${LOGFILE:-/var/log/hotbox.log}"
 BACKUP_DIR="${BACKUP_DIR:-/root/hotbox_backup_$(date +%Y%m%d_%H%M%S)}"
 ROLLBACK_SCRIPT="${ROLLBACK_SCRIPT:-/root/hotbox_rollback.sh}"
+
+# Refuse operator-supplied paths that look like injection or point at a
+# symlink. Called before the first log write.
+_validate_runtime_paths() {
+  local p
+  for p in "$LOGFILE" "$ROLLBACK_SCRIPT" "$BACKUP_DIR"; do
+    case "$p" in
+      *$'\n'*|*$'\r'*|*\;*|*\&*|*\|*|*\`*|*\$*)
+        echo "[ERROR] runtime path contains shell metacharacter: $p" >&2
+        exit 1 ;;
+    esac
+  done
+  # LOGFILE parent + non-symlink target
+  local logdir; logdir=$(dirname -- "$LOGFILE")
+  if [ ! -d "$logdir" ]; then
+    mkdir -p "$logdir" 2>/dev/null || { echo "[ERROR] cannot create $logdir" >&2; exit 1; }
+  fi
+  if [ -L "$LOGFILE" ]; then
+    echo "[ERROR] LOGFILE=$LOGFILE is a symlink; refusing to follow" >&2
+    exit 1
+  fi
+  # Create/pre-touch under a tight umask so the initial file is 0600
+  if [ ! -e "$LOGFILE" ]; then
+    ( umask 0077; : > "$LOGFILE" ) 2>/dev/null || true
+  fi
+}
 
 # Default control flags
 DRY_RUN=${DRY_RUN:-0}
@@ -85,7 +115,7 @@ REPORT_FILE=${REPORT_FILE:-""}
 
 # Gate for the "red team" / offensive-tradecraft features (LD_PRELOAD process
 # hiding, domain fronting, stager hosting, log suppression, process name
-# obfuscation, traffic shaping). Off by default — these features have no
+# obfuscation, traffic shaping). Off by default; these features have no
 # place on a normal hardened server and reading "Hotbox" as a benign tool
 # requires them to be opt-in. Enable with --enable-redteam or set
 # HOTBOX_ENABLE_REDTEAM=1.
@@ -194,23 +224,27 @@ check_network() {
 }
 
 wait_for_pkg_mgr() {
-  # Waits for package manager locks to be released
+  # Waits for package manager locks to be released (max ~5 minutes)
   local mgr="$1"
+  local _i=0 _max=100
   case "$mgr" in
     apt)
       while fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || fuser /var/lib/apt/lists/lock >/dev/null 2>&1; do
+        _i=$((_i+1)); [ "$_i" -ge "$_max" ] && { log "[WARN] Timed out waiting for apt locks; proceeding anyway."; break; }
         log "Waiting for apt locks to be released..."
         sleep 3
       done
       ;;
     dnf|yum)
       while pgrep -x yum >/dev/null || pgrep -x dnf >/dev/null; do
+        _i=$((_i+1)); [ "$_i" -ge "$_max" ] && { log "[WARN] Timed out waiting for yum/dnf; proceeding anyway."; break; }
         log "Waiting for yum/dnf to finish..."
         sleep 3
       done
       ;;
     pacman)
       while fuser /var/lib/pacman/db.lck >/dev/null 2>&1; do
+        _i=$((_i+1)); [ "$_i" -ge "$_max" ] && { log "[WARN] Timed out waiting for pacman lock; proceeding anyway."; break; }
         log "Waiting for pacman lock to be released..."
         sleep 3
       done
@@ -239,7 +273,7 @@ detect_pkg_manager() {
 # --- Help menu ---
 print_help() {
   cat <<EOF
-Hotbox - Comprehensive Linux Server Hardening Script
+Hotbox - Linux Server Hardening Script
 
 Usage:
   sudo ./hotbox.sh [flags]
@@ -254,7 +288,7 @@ Modes:
 
 Presets:
   --profile=NAME            Apply a named preset before parsing other flags.
-                            Available: cis-baseline, web-baseline, c2-baseline,
+                            Available: secure-baseline, web-baseline, c2-baseline,
                             aws-baseline, gcp-baseline, docker-host.
                             Combine with --enable-redteam to opt into advanced
                             C2 tradecraft features.
@@ -294,7 +328,7 @@ Examples:
   sudo ./hotbox.sh --auto
   sudo ./hotbox.sh -aw -nginx
   sudo ./hotbox.sh -ac
-  sudo ./hotbox.sh --profile=cis-baseline --dry-run
+  sudo ./hotbox.sh --profile=secure-baseline --dry-run
   sudo ./hotbox.sh --config=/etc/hotbox/hotbox.conf
   sudo ./hotbox.sh -ac --enable-redteam
   sudo ./hotbox.sh --auto --log-format=json
@@ -309,7 +343,6 @@ EOF
 
 
 install_packages() {
-  # Installs packages with appropriate package manager
   local packages=("$@")
   case "$PKG_MGR" in
     apt)
@@ -674,13 +707,20 @@ enable_and_start_service() {
 
 validate_ip() {
   local ip="$1"
-  # IPv4
-  if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-    for octet in $(echo "$ip" | tr '.' ' '); do
+  # Strip optional CIDR suffix for per-octet validation
+  local bare_ip="${ip%%/*}"
+  local cidr_suffix="${ip#*/}"
+  # IPv4 (bare or with /prefix)
+  if [[ "$bare_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    for octet in $(echo "$bare_ip" | tr '.' ' '); do
       if (( octet < 0 || octet > 255 )); then
         return 1
       fi
     done
+    # Validate CIDR prefix length if present
+    if [ "$bare_ip" != "$ip" ]; then
+      [[ "$cidr_suffix" =~ ^[0-9]+$ ]] && (( cidr_suffix >= 0 && cidr_suffix <= 32 )) || return 1
+    fi
     return 0
   fi
   # IPv6 (robust regex)
@@ -890,7 +930,7 @@ prompt_choice() {
         return 0
       fi
     done
-    echo "Choose one of: $choices"
+    echo "Choose one of: $choices" >&2
   done
 }
 
@@ -937,8 +977,19 @@ create_self_signed_cert() {
   fi
 
   mkdir -p "$cert_dir"
-  openssl req -newkey rsa:4096 -nodes -keyout "$cert_key" -x509 -days 365 -out "$cert_crt" -subj "/CN=$(hostname)"
-  log "Created self-signed certificate at $cert_crt"
+  chmod 0755 "$cert_dir" 2>/dev/null || true
+  local hn
+  hn=$(hostname 2>/dev/null || echo "localhost")
+  (
+    umask 0077
+    openssl req -newkey rsa:4096 -nodes \
+      -keyout "$cert_key" -x509 -days 365 -out "$cert_crt" \
+      -subj "/CN=${hn}" \
+      -addext "subjectAltName=DNS:${hn},DNS:localhost,IP:127.0.0.1"
+  )
+  chmod 0600 "$cert_key" 2>/dev/null || true
+  chmod 0644 "$cert_crt" 2>/dev/null || true
+  log "Created self-signed certificate at $cert_crt (key mode 0600)"
 }
 
 backup_configs() {
@@ -957,6 +1008,8 @@ backup_configs() {
   backup_file /etc/iptables/rules.v6
   backup_file /etc/sysconfig/iptables # RedHat iptables config
   backup_file /etc/fail2ban/jail.local
+  backup_file /etc/ssh/sshd_config
+  backup_file /etc/knockd.conf
   if [ -d /etc/nginx ]; then
     backup_file /etc/nginx/nginx.conf
     backup_file /etc/nginx/conf.d/default.conf
@@ -968,7 +1021,17 @@ backup_configs() {
 }
 
 create_rollback_script() {
-  # Write header and embed the actual BACKUP_DIR value
+  # Write header and embed the actual BACKUP_DIR value.
+  # BACKUP_DIR is passed through printf %q so shell metacharacters cannot
+  # escape the double quotes when the rollback script is sourced later.
+  local _bdir_q
+  _bdir_q=$(printf '%q' "$BACKUP_DIR")
+  # Refuse to follow a symlink — a pre-planted symlink at $ROLLBACK_SCRIPT
+  # would let an attacker overwrite the target as root.
+  if [ -L "$ROLLBACK_SCRIPT" ]; then
+    rm -f "$ROLLBACK_SCRIPT"
+  fi
+  ( umask 0077; : > "$ROLLBACK_SCRIPT" ) || { log "[ERROR] cannot create $ROLLBACK_SCRIPT"; return 1; }
   cat > "$ROLLBACK_SCRIPT" <<EOF
 #!/bin/bash
 # Rollback script generated by Hotbox to undo changes
@@ -976,7 +1039,7 @@ set -euo pipefail
 
 echo "Rolling back Hotbox changes..."
 
-BACKUP_DIR="${BACKUP_DIR}"
+BACKUP_DIR=${_bdir_q}
 EOF
 
   # Append the rest without expanding variables now
@@ -1002,6 +1065,8 @@ if [ -d "$BACKUP_DIR" ]; then
       user.rules*) cp -a "$f" /etc/ufw/user.rules || true ;;
       server.crt*) cp -a "$f" /etc/ssl/apache/server.crt || cp -a "$f" /etc/ssl/nginx/server.crt || true ;;
       server.key*) cp -a "$f" /etc/ssl/apache/server.key || cp -a "$f" /etc/ssl/nginx/server.key || true ;;
+      sshd_config*) cp -a "$f" /etc/ssh/sshd_config || true ;;
+      knockd.conf*) cp -a "$f" /etc/knockd.conf || true ;;
       cron.d)
         # The whole /etc/cron.d directory was backed up; restore its contents.
         if [ -d "$f" ]; then
@@ -1014,6 +1079,24 @@ if [ -d "$BACKUP_DIR" ]; then
   done
   echo "Restored backups from $BACKUP_DIR"
 fi
+
+# Remove hotbox-authored SSH drop-in and reload sshd if valid
+if [ -f /etc/ssh/sshd_config.d/00-hotbox-hardening.conf ]; then
+  rm -f /etc/ssh/sshd_config.d/00-hotbox-hardening.conf
+fi
+if command -v sshd &>/dev/null && sshd -t 2>/dev/null; then
+  systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+fi
+
+# Remove hotbox-authored sudo drop-in
+rm -f /etc/sudoers.d/99-hotbox-hardened 2>/dev/null || true
+
+# Remove hotbox audit env file
+rm -f /etc/hotbox/audit.env /etc/cron.d/hotbox-scheduled-audit 2>/dev/null || true
+
+# Remove hotbox systemd docker drop-in
+rm -f /etc/systemd/system/docker.service.d/hotbox-hardened.conf 2>/dev/null || true
+systemctl daemon-reload 2>/dev/null || true
 
 # Remount /tmp if fstab was restored
 mount -a || true
@@ -1038,10 +1121,21 @@ fi
 if command -v iptables &>/dev/null; then
   iptables -P OUTPUT ACCEPT 2>/dev/null || true
   iptables -F OUTPUT 2>/dev/null || true
+  # If we restored a rules.v4 backup, load it into the live kernel so the
+  # pre-hotbox INPUT/FORWARD/OUTPUT rules are actually in effect instead of
+  # ACCEPT-until-reboot.
+  if [ -f /etc/iptables/rules.v4 ] && command -v iptables-restore &>/dev/null; then
+    iptables-restore < /etc/iptables/rules.v4 2>/dev/null || true
+  elif [ -f /etc/sysconfig/iptables ] && command -v iptables-restore &>/dev/null; then
+    iptables-restore < /etc/sysconfig/iptables 2>/dev/null || true
+  fi
 fi
 if command -v ip6tables &>/dev/null; then
   ip6tables -P OUTPUT ACCEPT 2>/dev/null || true
   ip6tables -F OUTPUT 2>/dev/null || true
+  if [ -f /etc/iptables/rules.v6 ] && command -v ip6tables-restore &>/dev/null; then
+    ip6tables-restore < /etc/iptables/rules.v6 2>/dev/null || true
+  fi
 fi
 if command -v ufw &>/dev/null; then
   ufw disable || true
@@ -1061,20 +1155,38 @@ if command -v systemctl &>/dev/null; then
   systemctl disable httpd || true
 fi
 
-# Optionally stop/disable fail2ban and auditd
-if command -v systemctl &>/dev/null; then
-  systemctl stop fail2ban || true
-  systemctl disable fail2ban || true
-  systemctl stop auditd || true
-  systemctl disable auditd || true
+# Only stop fail2ban/auditd if we backed up their configs (meaning hotbox
+# modified them). If jail.local/audit.rules backups don't exist, the operator
+# either had pre-existing installations we shouldn't touch, or fail2ban/auditd
+# were never configured in the first place. Restore the config first, then
+# restart the service instead of disabling it.
+if [ -f "$BACKUP_DIR/jail.local" ] || [ -f "$BACKUP_DIR/jail.local.bak" ]; then
+  cp -a "$BACKUP_DIR"/jail.local* /etc/fail2ban/jail.local 2>/dev/null || true
+  systemctl restart fail2ban 2>/dev/null || true
 fi
 
-# C2 cleanup: knockd, rsyslog drop-ins, nginx proxy/fronting, LD_PRELOAD hiding, tc, iptables DNAT, systemd persistence
-if command -v systemctl &>/dev/null; then
-  systemctl stop knockd || true
-  systemctl disable knockd || true
+# Only touch knockd if it was configured by hotbox (backup present).
+if [ -f "$BACKUP_DIR/knockd.conf" ]; then
+  cp -a "$BACKUP_DIR/knockd.conf" /etc/knockd.conf 2>/dev/null || true
+  systemctl restart knockd 2>/dev/null || true
+elif [ -f /etc/knockd.conf ]; then
+  # No backup: only remove hotbox-added lines, don't delete the whole config
+  sed -i '/# HOTBOX-KNOCK-/,/^$/d' /etc/knockd.conf 2>/dev/null || true
 fi
-[ -f /etc/knockd.conf ] && rm -f /etc/knockd.conf || true
+
+# Kill detached socat listeners that setup_multi_listener / setup_proxy_relay
+# started via nohup (they have no systemd unit, so nothing above kills them).
+if [ -d /var/run/hotbox ]; then
+  for pidfile in /var/run/hotbox/c2-*.pid; do
+    [ -e "$pidfile" ] || continue
+    _pid=$(cat "$pidfile" 2>/dev/null || echo "")
+    if [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null; then
+      kill "$_pid" 2>/dev/null || true
+    fi
+    rm -f "$pidfile" 2>/dev/null || true
+  done
+  rmdir /var/run/hotbox 2>/dev/null || true
+fi
 
 # Remove rsyslog drop-in rules for C2 suppression and restart
 if [ -d /etc/rsyslog.d ]; then
@@ -1101,11 +1213,16 @@ if command -v tc &>/dev/null; then
   tc qdisc del dev "$IFACE" root 2>/dev/null || true
 fi
 
-# Remove iptables DNAT rules added by Hotbox (with comment HOTBOX-C2-DNAT-*)
+# Remove iptables DNAT rules added by Hotbox (with comment HOTBOX-C2-DNAT-*).
+# Wrap the pipeline: grep exits 1 when nothing matches, which under
+# `set -euo pipefail` would abort the rest of rollback silently.
 if command -v iptables &>/dev/null; then
-  iptables -t nat -S PREROUTING 2>/dev/null | grep 'HOTBOX-C2-DNAT-' | sed 's/^-A /-D /' | while read -r RULE; do
-    iptables -t nat $RULE 2>/dev/null || true
-  done
+  { iptables -t nat -S PREROUTING 2>/dev/null || true; } \
+    | { grep 'HOTBOX-C2-DNAT-' || true; } \
+    | sed 's/^-A /-D /' \
+    | while read -r RULE; do
+        [ -n "$RULE" ] && iptables -t nat $RULE 2>/dev/null || true
+      done
 fi
 
 # Remove C2 persistence unit
@@ -1120,14 +1237,29 @@ rm -rf /var/www/html/stagers 2>/dev/null || true
 
 # Destroy ipset sets created by Hotbox blocklists
 if command -v ipset &>/dev/null; then
+  iptables -D INPUT -m set --match-set spamhaus-drop src -j DROP 2>/dev/null || true
+  iptables -D INPUT -m set --match-set et-blocks src -j DROP 2>/dev/null || true
   ipset destroy spamhaus-drop 2>/dev/null || true
   ipset destroy et-blocks 2>/dev/null || true
 fi
 
+# Restore Docker daemon config if backed up
+for _f in "$BACKUP_DIR"/daemon.json*; do
+  [ -e "$_f" ] && cp -a "$_f" /etc/docker/daemon.json && systemctl restart docker 2>/dev/null || true
+done
+
+# Restore chrony config if backed up; unlock resolv.conf first
+chattr -i /etc/resolv.conf 2>/dev/null || true
+for _f in "$BACKUP_DIR"/chrony.conf*; do
+  [ -e "$_f" ] && \
+    { cp -a "$_f" /etc/chrony/chrony.conf 2>/dev/null || cp -a "$_f" /etc/chrony.conf 2>/dev/null || true; } && \
+    { systemctl restart chrony 2>/dev/null || systemctl restart chronyd 2>/dev/null || true; }
+done
+
 echo "Rollback complete."
 EOF
 
-  chmod +x "$ROLLBACK_SCRIPT"
+  chmod 700 "$ROLLBACK_SCRIPT"
   log "Created rollback script at $ROLLBACK_SCRIPT"
 }
 
@@ -1209,12 +1341,16 @@ setup_firewall_iptables() {
   run_cmd ip6tables -Z
   run_cmd ip6tables -A INPUT -i lo -j ACCEPT
   run_cmd ip6tables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-    # IPv6 SSH rule: only source-match if SSH_ALLOWED_IP is IPv6; otherwise allow 22/tcp broadly for IPv6
+    # IPv6 SSH rule: only source-match if SSH_ALLOWED_IP is IPv6. Otherwise DROP IPv6 SSH
+    # (fail-closed). Opening v6 broadly when the v4 policy is source-restricted would
+    # bypass the operator's stated ACL.
     if [ -n "$SSH_ALLOWED_IP" ] && [[ "$SSH_ALLOWED_IP" == *:* ]]; then
-  run_cmd ip6tables -A INPUT -p tcp -s "$SSH_ALLOWED_IP" --dport 22 -j ACCEPT
+      run_cmd ip6tables -A INPUT -p tcp -s "$SSH_ALLOWED_IP" --dport 22 -j ACCEPT
+    elif [ -n "${SSH_ALLOWED_IP6:-}" ]; then
+      run_cmd ip6tables -A INPUT -p tcp -s "$SSH_ALLOWED_IP6" --dport 22 -j ACCEPT
     else
-      log "[WARN] SSH_ALLOWED_IP is not IPv6; allowing IPv6 SSH from any source to avoid ip6tables error."
-  run_cmd ip6tables -A INPUT -p tcp --dport 22 -j ACCEPT
+      log "[WARN] SSH_ALLOWED_IP is IPv4; IPv6 SSH will be DROPPED. Set SSH_ALLOWED_IP6 to open v6."
+      run_cmd ip6tables -A INPUT -p tcp --dport 22 -j DROP
     fi
     # Allow C2 port only in c2/both modes
     if [[ "${SERVER_MODE:-}" == "c2" || "${SERVER_MODE:-}" == "both" ]]; then
@@ -1551,16 +1687,27 @@ configure_tls_strong() {
     return
   fi
 
+  # PFS-only cipher list: ECDHE only, no static RSA key exchange. Excludes
+  # CBC modes, SHA1, MD5, 3DES, NULL, DSS, and export. Mozilla "intermediate"
+  # roughly, with HSTS. This is a stronger floor than 'HIGH:!aNULL:!MD5:!3DES'
+  # which still permits non-PFS RSA-kex suites.
+  local _CIPHERS='ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256'
+
   local TLS_CONF_SNIPPET_APACHE="
 SSLProtocol -all +TLSv1.2 +TLSv1.3
-SSLCipherSuite HIGH:!aNULL:!MD5:!3DES
+SSLCipherSuite ${_CIPHERS}
 SSLHonorCipherOrder on
+SSLSessionTickets off
+Header always set Strict-Transport-Security \"max-age=63072000; includeSubDomains\"
 "
 
   local TLS_CONF_SNIPPET_NGINX="
 ssl_protocols TLSv1.2 TLSv1.3;
-ssl_ciphers 'HIGH:!aNULL:!MD5:!3DES';
+ssl_ciphers '${_CIPHERS}';
 ssl_prefer_server_ciphers on;
+ssl_session_tickets off;
+ssl_session_cache shared:SSL:10m;
+add_header Strict-Transport-Security \"max-age=63072000; includeSubDomains\" always;
 "
 
   if [ "$INSTALL_APACHE" = "yes" ]; then
@@ -1665,7 +1812,7 @@ harden_ssh() {
   log "Applying SSH hardening..."
   local sshd_main="/etc/ssh/sshd_config"
   local dropdir="/etc/ssh/sshd_config.d"
-  local dropfile="$dropdir/99-hotbox-hardening.conf"
+  local dropfile="$dropdir/00-hotbox-hardening.conf"
   # Pre-checks to avoid noisy errors on minimal systems
   if ! command -v sshd >/dev/null 2>&1 && [ ! -f "$sshd_main" ]; then
     log "[WARN] OpenSSH server not detected (sshd not found) and $sshd_main missing; skipping SSH hardening."
@@ -2032,15 +2179,52 @@ harden_tmp() {
   fi
 }
 
+# Reject blocklist entries that would black-hole the host itself: any
+# RFC1918 range, loopback, link-local, or a CIDR that overlaps one of the
+# host's own routes / SSH_ALLOWED_IP. Compromised feeds have historically
+# shipped such entries and would sever remote admin access.
+_blocklist_ip_is_safe() {
+  local ip="$1"
+  case "$ip" in
+    10.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*|192.168.*|127.*|169.254.*|0.0.0.0/*)
+      return 1 ;;
+  esac
+  # Refuse anything overlapping the operator's own SSH source
+  if [ -n "${SSH_ALLOWED_IP:-}" ] && [ "$ip" = "${SSH_ALLOWED_IP%/*}" ]; then
+    return 1
+  fi
+  # Refuse if the entry contains the host's own public IP (best-effort)
+  if command -v ip >/dev/null 2>&1; then
+    local host_ip
+    host_ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '/src/{for(i=1;i<=NF;i++)if($i=="src"){print $(i+1); exit}}')
+    if [ -n "$host_ip" ] && [ "$ip" = "$host_ip" ]; then
+      return 1
+    fi
+  fi
+  return 0
+}
+
 apply_ip_blocklists() {
   if [ "$ENABLE_BLOCKLISTS" = "yes" ]; then
     log "Setting up IP blocklists..."
 
     install_packages ipset curl
 
-    # Create ipset sets
+    # Create ipset sets and wire them into iptables INPUT.
+    # Insert at position 3 so `-i lo -j ACCEPT` (pos 1) and
+    # `ESTABLISHED,RELATED -j ACCEPT` (pos 2) still match first — a false-positive
+    # in a downloaded blocklist that happened to contain the admin's egress IP
+    # would otherwise sever the live SSH session before conntrack could match.
     run_cmd ipset create spamhaus-drop hash:net -exist
     run_cmd ipset create et-blocks hash:net -exist
+    if [ "$DRY_RUN" -eq 0 ]; then
+      iptables -C INPUT -m set --match-set spamhaus-drop src -j DROP 2>/dev/null || \
+        iptables -I INPUT 3 -m set --match-set spamhaus-drop src -j DROP 2>/dev/null || \
+        log "[WARN] Could not add spamhaus-drop iptables rule (xt_set module missing?)"
+      iptables -C INPUT -m set --match-set et-blocks src -j DROP 2>/dev/null || \
+        iptables -I INPUT 3 -m set --match-set et-blocks src -j DROP 2>/dev/null || \
+        log "[WARN] Could not add et-blocks iptables rule"
+    fi
 
     if [ "$ENABLE_SPAMHAUS" = "yes" ]; then
       log "Downloading Spamhaus DROP list..."
@@ -2051,7 +2235,7 @@ apply_ip_blocklists() {
         local spamhaus_tmp
         spamhaus_tmp=$(mktemp /tmp/spamhaus_XXXXXX.txt)
         trap 'rm -f "$spamhaus_tmp"' RETURN
-        curl -fsSL https://www.spamhaus.org/drop/drop.txt -o "$spamhaus_tmp"
+        curl -fsSL --max-time 30 https://www.spamhaus.org/drop/drop.txt -o "$spamhaus_tmp"
 
         # Validate file has IP addresses
         if ! grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' "$spamhaus_tmp"; then
@@ -2060,15 +2244,22 @@ apply_ip_blocklists() {
           # Flush and add IPs
           run_cmd ipset flush spamhaus-drop
 
-          count=0
+          count=0; skipped=0
           while read -r ip; do
             ip=${ip%% *}
             if [[ -n "$ip" && "$ip" != \;* ]]; then
+              # Enforce CIDR shape before adding
+              if ! [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]+)?$ ]]; then
+                skipped=$((skipped+1)); continue
+              fi
+              if ! _blocklist_ip_is_safe "$ip"; then
+                skipped=$((skipped+1)); continue
+              fi
               ipset add spamhaus-drop "$ip" || log "[WARN] Failed to add $ip to spamhaus-drop ipset"
               count=$((count+1))
             fi
           done < "$spamhaus_tmp"
-          log "Spamhaus DROP list applied. Total IPs added: $count"
+          log "Spamhaus DROP list applied. Total IPs added: $count (skipped $skipped for self-safety)"
         fi
 
         rm -f "$spamhaus_tmp"
@@ -2084,21 +2275,27 @@ apply_ip_blocklists() {
         local et_tmp
         et_tmp=$(mktemp /tmp/etblocks_XXXXXX.txt)
         trap 'rm -f "$et_tmp"' RETURN
-        curl -fsSL https://rules.emergingthreats.net/fwrules/emerging-Block-IPs.txt -o "$et_tmp"
+        curl -fsSL --max-time 30 https://rules.emergingthreats.net/fwrules/emerging-Block-IPs.txt -o "$et_tmp"
 
         if ! grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' "$et_tmp"; then
           log "[ERROR] Emerging Threats blocklist download failed or invalid content."
         else
           run_cmd ipset flush et-blocks
 
-          count=0
+          count=0; skipped=0
           while read -r ip; do
             # skip comments
             [[ "$ip" == \#* || -z "$ip" ]] && continue
+            if ! [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]+)?$ ]]; then
+              skipped=$((skipped+1)); continue
+            fi
+            if ! _blocklist_ip_is_safe "$ip"; then
+              skipped=$((skipped+1)); continue
+            fi
             ipset add et-blocks "$ip" || log "[WARN] Failed to add $ip to et-blocks ipset"
             count=$((count+1))
           done < "$et_tmp"
-          log "Emerging Threats blocklist applied. Total IPs added: $count"
+          log "Emerging Threats blocklist applied. Total IPs added: $count (skipped $skipped for self-safety)"
         fi
 
         rm -f "$et_tmp"
@@ -2150,11 +2347,17 @@ setup_patchme_purgeme() {
     log "PatchMe cron job not enabled."
   fi
 
-  # PurgeMe cron job (from One-Liners repo, 2AM daily by default)
+  # PurgeMe cron job. Log truncation on a hardened server is anti-forensics,
+  # so this is gated by --enable-redteam. Even then, we only rotate hotbox's
+  # OWN log and known ephemeral debug logs (not auth.log/syslog/audit.log).
   if [ "$ENABLE_PURGEME" = "yes" ]; then
-    local purgeme_cron="# PurgeMe: Log cleanup (truncate .log files older than 2 days, logs to /var/log/log-cleanup.log)"
-    purgeme_cron+=$'\n'"$PURGEME_SCHEDULE find /var/log -type f -name '*.log' -mtime +2 -exec truncate -s 0 {} + > /var/log/log-cleanup.log 2>&1"
-    new_cron=$(printf "%s\n%s\n" "$new_cron" "$purgeme_cron")
+    if ! redteam_allowed "PurgeMe /var/log cleanup"; then
+      log "PurgeMe requested but --enable-redteam not set; skipping (log truncation is anti-forensics)."
+    else
+      local purgeme_cron="# PurgeMe: rotate hotbox log + debug logs older than 7 days"
+      purgeme_cron+=$'\n'"$PURGEME_SCHEDULE find /var/log/hotbox.log /var/log/hotbox-*.log -type f -mtime +7 -exec truncate -s 0 {} + > /var/log/log-cleanup.log 2>&1"
+      new_cron=$(printf "%s\n%s\n" "$new_cron" "$purgeme_cron")
+    fi
   else
     log "PurgeMe cron job not enabled."
   fi
@@ -2213,12 +2416,19 @@ setup_proxy_relay() {
       return
     fi
     install_packages socat
+    # Respect C2_LOCALONLY: socat TCP-LISTEN without bind= listens on 0.0.0.0
+    # which would defeat operator's loopback-only intent.
+    local bind_addr="0.0.0.0"
+    [ "${C2_LOCALONLY:-no}" = "yes" ] && bind_addr="127.0.0.1"
     if [ "$DRY_RUN" -eq 1 ]; then
-      echo "[DRY-RUN] Would start socat relay TCP-LISTEN:$C2_PROXY_PORT -> 127.0.0.1:$C2_PORT"
+      echo "[DRY-RUN] Would start socat relay TCP-LISTEN:$C2_PROXY_PORT (bind $bind_addr) -> 127.0.0.1:$C2_PORT"
     else
-      nohup socat "TCP-LISTEN:${C2_PROXY_PORT},reuseaddr,fork" "TCP:127.0.0.1:${C2_PORT}" &
+      nohup socat "TCP-LISTEN:${C2_PROXY_PORT},bind=${bind_addr},reuseaddr,fork" "TCP:127.0.0.1:${C2_PORT}" >/dev/null 2>&1 &
+      local _pid=$!
+      mkdir -p /var/run/hotbox 2>/dev/null || true
+      echo "$_pid" > "/var/run/hotbox/c2-relay-${C2_PROXY_PORT}.pid" 2>/dev/null || true
     fi
-    log "SOCKS/HTTP proxy relay enabled on $C2_PROXY_PORT -> $C2_PORT"
+    log "SOCKS/HTTP proxy relay enabled on ${bind_addr}:$C2_PROXY_PORT -> 127.0.0.1:$C2_PORT"
   fi
 }
 
@@ -2306,17 +2516,22 @@ setup_multi_listener() {
       return
     fi
     install_packages socat
+    local bind_addr="0.0.0.0"
+    [ "${C2_LOCALONLY:-no}" = "yes" ] && bind_addr="127.0.0.1"
     for port in $C2_LISTENER_PORTS; do
       if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
         log "[WARN] Skipping invalid listener port: $port"
         continue
       fi
       if [ "$DRY_RUN" -eq 1 ]; then
-        echo "[DRY-RUN] Would start socat listener on $port forwarding to $C2_PORT"
+        echo "[DRY-RUN] Would start socat listener on ${bind_addr}:$port forwarding to $C2_PORT"
       else
-        nohup socat "TCP-LISTEN:${port},reuseaddr,fork" "TCP:127.0.0.1:${C2_PORT}" &
+        nohup socat "TCP-LISTEN:${port},bind=${bind_addr},reuseaddr,fork" "TCP:127.0.0.1:${C2_PORT}" >/dev/null 2>&1 &
+        local _pid=$!
+        mkdir -p /var/run/hotbox 2>/dev/null || true
+        echo "$_pid" > "/var/run/hotbox/c2-listener-${port}.pid" 2>/dev/null || true
       fi
-      log "Additional C2 listener started on $port -> $C2_PORT"
+      log "Additional C2 listener started on ${bind_addr}:$port -> $C2_PORT"
     done
   fi
 }
@@ -2336,11 +2551,15 @@ setup_acme_cert() {
   fi
 }
 
-# 7. Remote Logging/Alerting
+# 7. Remote Logging/Alerting.
+# Defaults to TCP forwarding (@@) for reliability + integrity; set
+# C2_LOG_REMOTE_PROTO=udp to fall back to legacy UDP syslog (unauth,
+# unencrypted, spoofable — not recommended).
 setup_remote_logging() {
   if [ "$C2_REMOTE_LOGGING" = "yes" ]; then
     local rhost="$C2_LOG_REMOTE_HOST"
     local rport="$C2_LOG_REMOTE_PORT"
+    local rproto="${C2_LOG_REMOTE_PROTO:-tcp}"
     # Validate to prevent newline injection into rsyslog.conf
     if [[ ! "$rhost" =~ ^[a-zA-Z0-9._-]+$ ]]; then
       error "C2_LOG_REMOTE_HOST contains invalid characters: $rhost"
@@ -2348,16 +2567,22 @@ setup_remote_logging() {
     if [[ ! "$rport" =~ ^[0-9]+$ ]] || (( rport < 1 || rport > 65535 )); then
       error "C2_LOG_REMOTE_PORT must be a number 1-65535: $rport"
     fi
+    local _sigil
+    case "$rproto" in
+      tcp) _sigil="@@" ;;
+      udp) _sigil="@";  log "[WARN] Using UDP syslog forwarding: cleartext, unauth, spoofable." ;;
+      *)   error "C2_LOG_REMOTE_PROTO must be 'tcp' or 'udp'; got: $rproto" ;;
+    esac
     if [ "$DRY_RUN" -eq 1 ]; then
-      echo "[DRY-RUN] Would append '*.* @$rhost:$rport' to /etc/rsyslog.conf and restart rsyslog"
+      echo "[DRY-RUN] Would append '*.* ${_sigil}${rhost}:$rport' to /etc/rsyslog.conf and restart rsyslog"
     else
-      local _fwd_rule="*.* @${rhost}:${rport}"
+      local _fwd_rule="*.* ${_sigil}${rhost}:${rport}"
       if ! grep -qF "$_fwd_rule" /etc/rsyslog.conf 2>/dev/null; then
         echo "$_fwd_rule" >> /etc/rsyslog.conf
       fi
       safe_systemctl restart rsyslog || true
     fi
-    log "Remote syslog forwarding enabled to $rhost:$rport."
+    log "Remote syslog forwarding enabled to $rhost:$rport ($rproto)."
   fi
 }
 
@@ -2459,22 +2684,36 @@ obfuscate_c2_process() {
   fi
 }
 
-# 4. Egress filtering (block all outbound except established + DNS + loopback)
+# 4. Egress filtering (block all outbound except established + DNS + loopback).
+# DNS is restricted to configured resolvers (EGRESS_DNS_RESOLVERS, space-separated
+# IPs). Default: Cloudflare 1.1.1.1 + Quad9 9.9.9.9 — same as the DNS-security
+# module defaults. Allowing DNS to arbitrary destinations enables trivial
+# DNS-tunnel exfiltration for any implant that lands on the host.
 setup_egress_filtering() {
   if [ "$C2_EGRESS_FILTER" = "yes" ]; then
+    local resolvers="${EGRESS_DNS_RESOLVERS:-1.1.1.1 1.0.0.1 9.9.9.9 149.112.112.112}"
     if [ "$FIREWALL_BACKEND" = "iptables" ]; then
       run_cmd iptables -P OUTPUT DROP
       run_cmd iptables -A OUTPUT -o lo -j ACCEPT
       run_cmd iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-      # Allow DNS to any resolver (UDP/53 + TCP/53 for large responses)
-      run_cmd iptables -A OUTPUT -p udp --dport 53 -j ACCEPT
-      run_cmd iptables -A OUTPUT -p tcp --dport 53 -j ACCEPT
-      log "Egress filtering enabled (outbound: established + loopback + DNS only)."
+      local r
+      for r in $resolvers; do
+        if [[ "$r" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          run_cmd iptables -A OUTPUT -p udp -d "$r" --dport 53 -j ACCEPT
+          run_cmd iptables -A OUTPUT -p tcp -d "$r" --dport 53 -j ACCEPT
+        fi
+      done
+      log "Egress filtering enabled (outbound: established + loopback + DNS to allowlist [$resolvers])."
     elif [ "$FIREWALL_BACKEND" = "ufw" ]; then
       run_cmd ufw default deny outgoing
-      run_cmd ufw allow out 53/udp
-      run_cmd ufw allow out 53/tcp
-      log "Egress filtering enabled (outbound: DNS only)."
+      local r
+      for r in $resolvers; do
+        if [[ "$r" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          run_cmd ufw allow out to "$r" port 53 proto udp
+          run_cmd ufw allow out to "$r" port 53 proto tcp
+        fi
+      done
+      log "Egress filtering enabled (outbound: DNS to allowlist [$resolvers])."
     fi
   fi
 }
@@ -2503,10 +2742,40 @@ setup_c2_persistence() {
   if [ "$C2_PERSISTENCE" != "yes" ]; then
     return
   fi
-  # Resolve script path to an absolute path so systemd/cron can find it on boot
-  # (relative $0 like ./hotbox.sh would fail when launched from a different cwd).
-  local self
-  self=$(readlink -f "$0" 2>/dev/null || echo "$0")
+  # Resolve script path and copy it to a root-only location so boot-time
+  # re-execution does not run whatever bytes happen to sit at $0 (which may
+  # be a non-root-owned path like /tmp/hotbox.sh or /home/user/hotbox.sh).
+  local src self
+  src=$(readlink -f "$0" 2>/dev/null || echo "$0")
+  self="/usr/local/sbin/hotbox"
+  if [ "$DRY_RUN" -eq 0 ]; then
+    if [ ! -f "$self" ] || ! cmp -s "$src" "$self" 2>/dev/null; then
+      install -m 0755 -o root -g root "$src" "$self" 2>/dev/null || cp -a "$src" "$self"
+      chown root:root "$self" 2>/dev/null || true
+      chmod 0755 "$self" 2>/dev/null || true
+    fi
+  fi
+  # Refuse to enable persistence off a non-root-owned executable.
+  if [ "$DRY_RUN" -eq 0 ]; then
+    local self_owner self_mode
+    self_owner=$(stat -c '%u' "$self" 2>/dev/null || echo -1)
+    self_mode=$(stat -c '%a' "$self" 2>/dev/null || echo 777)
+    if [ "$self_owner" != "0" ]; then
+      log "[ERROR] refuse to enable C2 persistence: $self is not root-owned (owner=$self_owner)"
+      return 1
+    fi
+    case "$self_mode" in
+      *[2367])
+        log "[ERROR] refuse to enable C2 persistence: $self is writable by group/other (mode=$self_mode)"
+        return 1 ;;
+    esac
+  fi
+  # Validate C2_USER to prevent unit-file injection
+  local c2u="${C2_USER:-root}"
+  if [[ ! "$c2u" =~ ^[a-zA-Z_][a-zA-Z0-9_-]{0,31}$ ]]; then
+    log "[ERROR] C2_USER contains invalid characters; refusing to write systemd unit"
+    return 1
+  fi
 
   if [ "$C2_PERSIST_METHOD" = "systemd" ]; then
     local svc="c2-persist.service"
@@ -2515,7 +2784,7 @@ setup_c2_persistence() {
     else
       cat > "/etc/systemd/system/$svc" <<EOF
 [Unit]
-Description=C2 Persistence Service
+Description=Hotbox C2 Persistence Service
 After=network-online.target
 Wants=network-online.target
 
@@ -2524,15 +2793,24 @@ Type=simple
 ExecStart=/bin/bash $self --c2-persist
 Restart=on-failure
 RestartSec=5
-User=${C2_USER:-root}
+User=${c2u}
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_RAW
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
 
 [Install]
 WantedBy=multi-user.target
 EOF
+      chmod 0644 "/etc/systemd/system/$svc"
       safe_systemctl daemon-reload
       safe_systemctl enable "$svc"
     fi
-    log "C2 persistence enabled via systemd (unit: $svc)."
+    log "C2 persistence enabled via systemd (unit: $svc, ExecStart=$self)."
   else
     if [ "$DRY_RUN" -eq 1 ]; then
       echo "[DRY-RUN] Would remove any existing --c2-persist @reboot line and add: @reboot /bin/bash $self --c2-persist"
@@ -2543,7 +2821,7 @@ EOF
       fi
       (crontab -l 2>/dev/null; echo "@reboot /bin/bash $self --c2-persist") | crontab -
     fi
-    log "C2 persistence enabled via cron @reboot."
+    log "C2 persistence enabled via cron @reboot (path: $self)."
   fi
   # The persistence unit re-invokes hotbox.sh with --c2-persist, which execs
   # /etc/hotbox/c2-persist.sh. Warn loudly if the hook is missing so the
@@ -2577,9 +2855,20 @@ setup_c2_tls() {
         echo "[DRY-RUN] Would create self-signed C2 cert/key at /etc/ssl/c2"
       else
         mkdir -p /etc/ssl/c2
-        openssl req -newkey rsa:2048 -nodes -keyout "$key_path" -x509 -days 365 -out "$cert_path" -subj "/CN=$(hostname)"
+        chmod 0755 /etc/ssl/c2
+        local _c2_hn
+        _c2_hn=$(hostname 2>/dev/null || echo "localhost")
+        (
+          umask 0077
+          openssl req -newkey rsa:4096 -nodes \
+            -keyout "$key_path" -x509 -days 365 -out "$cert_path" \
+            -subj "/CN=${_c2_hn}" \
+            -addext "subjectAltName=DNS:${_c2_hn},DNS:localhost,IP:127.0.0.1"
+        )
+        chmod 0600 "$key_path" 2>/dev/null || true
+        chmod 0644 "$cert_path" 2>/dev/null || true
       fi
-      log "Generated self-signed TLS cert for C2 at $cert_path"
+      log "Generated self-signed TLS cert for C2 at $cert_path (key mode 0600)"
     fi
     # Integration with C2 service would use $cert_path and $key_path
   fi
@@ -2661,8 +2950,7 @@ setup_c2_dynamic_portfwd() {
 # Post-run summary of services and ports
 #############################################
 print_hardening_summary() {
-  # Emit a structured build-completion table for every module that was configured.
-  # Uses only the flag variables — does not probe the live system (that's run_audit).
+  # Uses only flag variables; does not probe the live system (that's run_audit).
   local _on="[+]" _off="[-]"
   local _w=22  # label column width
 
@@ -2678,7 +2966,7 @@ print_hardening_summary() {
 
   echo ""
   echo "╔══════════════════════════════════════════════════════════════╗"
-  printf  "║  %-60s  ║\n" "Hotbox Build Complete — Hardening Status"
+  printf  "║  %-60s  ║\n" "Hotbox Build Complete | Hardening Status"
   echo "╚══════════════════════════════════════════════════════════════╝"
   echo ""
 
@@ -2686,7 +2974,11 @@ print_hardening_summary() {
   echo "  ── Core Protection ──────────────────────────────────────────"
   _hrow "$_on"  "Firewall"            "${FIREWALL_BACKEND:-iptables} | IPv6: ${IPV6_ENABLED:-yes}"
   _hrow "$_on"  "SSH restriction"     "from ${SSH_ALLOWED_IP:-0.0.0.0/0} | port ${SSH_PORT:-22}"
-  _hrow "$_on"  "fail2ban"            "ban ${FAIL2BAN_BANTIME}s | max ${FAIL2BAN_MAXRETRY} retries"
+  if [ "${SKIP_GLOBALS:-0}" = "0" ]; then
+    _hrow "$_on"  "fail2ban"          "ban ${FAIL2BAN_BANTIME}s | max ${FAIL2BAN_MAXRETRY} retries"
+  else
+    _hrow "$_off" "fail2ban"          "skipped (--harden-only)"
+  fi
   if [ "${ENABLE_AUDITD:-no}" = "yes" ]; then
     _hrow "$_on"  "auditd"            "rules in /etc/audit/rules.d/99-hotbox.rules"
   else
@@ -2782,7 +3074,7 @@ print_hardening_summary() {
     _hrow "$_off" "WireGuard VPN"     "disabled"
   fi
   if [ "${ENABLE_SSH_2FA:-no}" = "yes" ]; then
-    _hrow "$_on"  "SSH 2FA (TOTP)"    "pam_google_authenticator — users must run google-authenticator"
+    _hrow "$_on"  "SSH 2FA (TOTP)"    "pam_google_authenticator (users must run google-authenticator)"
   else
     _hrow "$_off" "SSH 2FA (TOTP)"    "disabled"
   fi
@@ -3099,7 +3391,7 @@ load_config_file() {
   [ -z "$f" ] && return 0
   [ ! -f "$f" ] && error "--config: file not found: $f"
   [ ! -r "$f" ] && error "--config: file not readable: $f"
-  # Enforce root ownership and no group/world write — the file is sourced as
+  # Enforce root ownership and no group/world write; the file is sourced as
   # shell code with root privileges, so a writable config is a root backdoor.
   local _owner _perms
   _owner=$(stat -c '%u' "$f" 2>/dev/null || stat -f '%u' "$f" 2>/dev/null || echo "unknown")
@@ -3120,7 +3412,7 @@ load_config_file() {
 apply_profile() {
   local name="$1"
   case "$name" in
-    cis-baseline)
+    secure-baseline)
       # Safe, broadly-applicable hardening baseline. No C2, no web.
       SERVER_MODE="${SERVER_MODE:-}"   # leave unset → prompts for mode if interactive
       [ -z "$SERVER_MODE" ] && SERVER_MODE="web"  # baseline doesn't need C2
@@ -3132,7 +3424,7 @@ apply_profile() {
       ENABLE_PURGEME="no"
       HOTBOX_PROFILE_REQUESTS_HARDEN="ssh"
       SKIP_PROMPTS=1; SKIP_WEB_PROMPTS=1; SKIP_C2_PROMPTS=1; SKIP_OPSEC_PROMPTS=1
-      log "Applied profile: cis-baseline (firewall, SSH hardening, fail2ban, auditd, /tmp hardening, PatchMe)"
+      log "Applied profile: secure-baseline (firewall, SSH hardening, fail2ban, auditd, /tmp hardening, PatchMe)"
       ;;
     web-baseline)
       SERVER_MODE="web"
@@ -3197,10 +3489,10 @@ apply_profile() {
       HOTBOX_DOCKER_HOST="yes"   # tells kernel hardening to skip ip_forward restriction
       HOTBOX_PROFILE_REQUESTS_HARDEN="ssh"
       SKIP_PROMPTS=1; SKIP_WEB_PROMPTS=1; SKIP_C2_PROMPTS=1; SKIP_OPSEC_PROMPTS=1
-      log "Applied profile: docker-host (kernel, SSH, fail2ban, auditd, /tmp, accounts, sudo, auto-updates — Docker-safe)"
+      log "Applied profile: docker-host (kernel, SSH, fail2ban, auditd, /tmp, accounts, sudo, auto-updates; Docker-safe)"
       ;;
     *)
-      error "Unknown profile: $name (available: cis-baseline, web-baseline, c2-baseline, aws-baseline, gcp-baseline, docker-host)"
+      error "Unknown profile: $name (available: secure-baseline, web-baseline, c2-baseline, aws-baseline, gcp-baseline, docker-host)"
       ;;
   esac
 }
@@ -3575,6 +3867,8 @@ setup_container_hardening() {
   fi
   local daemon_json="/etc/docker/daemon.json"
   mkdir -p /etc/docker
+  [ -f "$daemon_json" ] && backup_file "$daemon_json"
+  # live-restore + userns-remap are mutually exclusive in Docker; no-new-privileges is a container flag, not a daemon key.
   if [ -f "$daemon_json" ] && command -v python3 >/dev/null 2>&1; then
     python3 - "$daemon_json" <<'PY_EOF' > "${daemon_json}.hotbox_tmp" && mv "${daemon_json}.hotbox_tmp" "$daemon_json" || true
 import json, sys
@@ -3586,21 +3880,20 @@ except Exception:
     cfg = {}
 cfg.update({
     "icc": False,
-    "no-new-privileges": True,
     "userns-remap": "default",
     "log-driver": "journald",
-    "live-restore": True,
 })
+# Remove keys that conflict with userns-remap
+cfg.pop("live-restore", None)
+cfg.pop("no-new-privileges", None)
 print(json.dumps(cfg, indent=2))
 PY_EOF
   else
     cat > "$daemon_json" <<'DAEMON_EOF'
 {
   "icc": false,
-  "no-new-privileges": true,
   "userns-remap": "default",
-  "log-driver": "journald",
-  "live-restore": true
+  "log-driver": "journald"
 }
 DAEMON_EOF
   fi
@@ -3610,8 +3903,8 @@ DAEMON_EOF
 [Service]
 NoNewPrivileges=yes
 PrivateTmp=yes
-ProtectSystem=strict
-ReadWritePaths=/var/lib/docker /etc/docker /run/docker
+ProtectSystem=full
+ReadWritePaths=/var/lib/docker /etc/docker /run
 DROPIN_EOF
   systemctl daemon-reload 2>/dev/null || true
   if systemctl is-active docker >/dev/null 2>&1; then
@@ -3644,12 +3937,26 @@ setup_cloud_hardening() {
     log "Detected cloud provider: $provider"
   fi
   if command -v iptables >/dev/null 2>&1; then
-    iptables -D OUTPUT -d 169.254.169.254 -m owner ! --uid-owner 0 -j DROP 2>/dev/null || true
-    iptables -I OUTPUT 1 -d 169.254.169.254 -m owner ! --uid-owner 0 -j DROP 2>/dev/null || \
-      log "[WARN] Could not insert IMDS iptables rule (xt_owner module may be missing)."
+    # Block IMDS for ALL users including root (the realistic threat model is
+    # post-exploit lateral movement, which typically already holds root).
+    # An allowlist for legitimate cloud-init/EC2 tools can be added by
+    # setting CLOUD_IMDS_ALLOW_UIDS="0 998" in the config, but we default
+    # to a hard block since IMDS credentials are a top-3 cloud exfil path.
+    local _allow_expr=""
+    if [ -n "${CLOUD_IMDS_ALLOW_UIDS:-}" ]; then
+      for uid in $CLOUD_IMDS_ALLOW_UIDS; do
+        if [[ "$uid" =~ ^[0-9]+$ ]]; then
+          iptables -D OUTPUT -d 169.254.169.254 -m owner --uid-owner "$uid" -j ACCEPT 2>/dev/null || true
+          iptables -I OUTPUT 1 -d 169.254.169.254 -m owner --uid-owner "$uid" -j ACCEPT 2>/dev/null || true
+        fi
+      done
+    fi
+    iptables -D OUTPUT -d 169.254.169.254 -j DROP 2>/dev/null || true
+    iptables -A OUTPUT -d 169.254.169.254 -j DROP 2>/dev/null || \
+      log "[WARN] Could not add IMDS iptables DROP rule."
     if command -v ip6tables >/dev/null 2>&1; then
-      ip6tables -D OUTPUT -d fe80::/10 -m owner ! --uid-owner 0 -j DROP 2>/dev/null || true
-      ip6tables -I OUTPUT 1 -d fe80::/10 -m owner ! --uid-owner 0 -j DROP 2>/dev/null || true
+      ip6tables -D OUTPUT -d fe80::/10 -j DROP 2>/dev/null || true
+      ip6tables -A OUTPUT -d fe80::/10 -j DROP 2>/dev/null || true
     fi
     if command -v iptables-save >/dev/null 2>&1 && [ -d /etc/iptables ]; then
       iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
@@ -3705,6 +4012,7 @@ setup_ntp_hardening() {
   else
     chrony_conf_path="/etc/chrony.conf"
   fi
+  backup_file "$chrony_conf_path"
   cat > "$chrony_conf_path" <<'CHRONY_EOF'
 # Hotbox hardened chrony configuration
 minsources 2
@@ -3739,7 +4047,7 @@ setup_dns_security() {
   fi
   case "$mode" in
     stub)
-      if ! systemctl list-unit-files systemd-resolved.service >/dev/null 2>&1; then
+      if ! systemctl cat systemd-resolved.service >/dev/null 2>&1; then
         log "[WARN] systemd-resolved not available; consider DNS_MODE=unbound."
         return 0
       fi
@@ -3800,7 +4108,7 @@ server:
 
 forward-zone:
     name: "."
-    forward-tls-upstream: yes
+    forward-ssl-upstream: yes
     forward-addr: 1.1.1.1@853#cloudflare-dns.com
     forward-addr: 1.0.0.1@853#cloudflare-dns.com
     forward-addr: 9.9.9.9@853#dns.quad9.net
@@ -3809,10 +4117,13 @@ UNBOUND_EOF
       unbound-anchor 2>/dev/null || true
       systemctl disable --now systemd-resolved 2>/dev/null || true
       systemctl enable unbound 2>/dev/null || true
-      systemctl restart unbound 2>/dev/null || log "[WARN] unbound restart failed; check config."
-      printf 'nameserver 127.0.0.1\nnameserver ::1\noptions edns0\n' > /etc/resolv.conf
-      chattr +i /etc/resolv.conf 2>/dev/null || true
-      log "DNS security applied (unbound DNSSEC-validating resolver with DoT upstream)."
+      if systemctl restart unbound 2>/dev/null; then
+        printf 'nameserver 127.0.0.1\nnameserver ::1\noptions edns0\n' > /etc/resolv.conf
+        chattr +i /etc/resolv.conf 2>/dev/null || true
+        log "DNS security applied (unbound DNSSEC-validating resolver with DoT upstream)."
+      else
+        log "[WARN] unbound failed to start; /etc/resolv.conf not modified. Run: unbound-checkconf"
+      fi
       ;;
     *)
       log "[WARN] Unknown DNS_MODE='$mode'; valid options: stub, unbound. Skipping."
@@ -3845,48 +4156,68 @@ setup_ssh_ca() {
   fi
   chmod 0600 "$ca_key"
   chmod 0644 "${ca_key}.pub"
+  # Initialize an empty KRL (Key Revocation List). Operators revoke a
+  # compromised cert with `ssh-keygen -k -u -f $ca_dir/revoked_keys <cert.pub>`
+  # then restart sshd.
+  local krl="$ca_dir/revoked_keys"
+  if [ ! -f "$krl" ]; then
+    ssh-keygen -k -f "$krl" 2>/dev/null || : > "$krl"
+    chmod 0600 "$krl" 2>/dev/null || true
+  fi
   local drop_dir="/etc/ssh/sshd_config.d"
   if [ -d "$drop_dir" ]; then
-    cat > "$drop_dir/99-hotbox-ca.conf" <<SSHCA_EOF
+    cat > "$drop_dir/00-hotbox-ca.conf" <<SSHCA_EOF
 TrustedUserCAKeys ${ca_key}.pub
 AuthorizedPrincipalsFile ${principals_dir}/%u
+RevokedKeys ${krl}
 SSHCA_EOF
+    chmod 0644 "$drop_dir/00-hotbox-ca.conf"
   else
-    if grep -q "TrustedUserCAKeys" "$sshd_conf" 2>/dev/null; then
-      sed -i "s|.*TrustedUserCAKeys.*|TrustedUserCAKeys ${ca_key}.pub|" "$sshd_conf"
-    else
-      echo "TrustedUserCAKeys ${ca_key}.pub" >> "$sshd_conf"
-    fi
-    if grep -q "AuthorizedPrincipalsFile" "$sshd_conf" 2>/dev/null; then
-      sed -i "s|.*AuthorizedPrincipalsFile.*|AuthorizedPrincipalsFile ${principals_dir}/%u|" "$sshd_conf"
-    else
-      echo "AuthorizedPrincipalsFile ${principals_dir}/%u" >> "$sshd_conf"
-    fi
+    for _kv in "TrustedUserCAKeys ${ca_key}.pub" \
+               "AuthorizedPrincipalsFile ${principals_dir}/%u" \
+               "RevokedKeys ${krl}"; do
+      _key="${_kv%% *}"
+      if grep -q "^${_key}" "$sshd_conf" 2>/dev/null; then
+        sed -i "s|^${_key}.*|${_kv}|" "$sshd_conf"
+      else
+        echo "$_kv" >> "$sshd_conf"
+      fi
+    done
   fi
   local sign_helper="/usr/local/sbin/hotbox-ssh-sign"
   cat > "$sign_helper" <<SIGN_EOF
 #!/bin/bash
 # Usage: hotbox-ssh-sign <username> <pubkey_path> [validity]
+# Default validity is 8 hours (shift-length credential; ephemeral by design).
+# Restrictive certificate options: no agent/port/x11 forwarding, no PTY
+# by default. Override any of these by editing this script or setting
+# HOTBOX_SSH_CERT_OPTS to pass additional -O flags.
 set -euo pipefail
 USER_NAME="\${1:?Usage: hotbox-ssh-sign <user> <pubkey> [validity]}"
 PUBKEY="\${2:?Usage: hotbox-ssh-sign <user> <pubkey> [validity]}"
-VALIDITY="\${3:-+365d}"
+VALIDITY="\${3:-+8h}"
 CA_KEY="${ca_key}"
 PRINCIPALS_FILE="${principals_dir}/\${USER_NAME}"
 if [ ! -f "\$PRINCIPALS_FILE" ]; then
   printf '%s\n' "\$USER_NAME" > "\$PRINCIPALS_FILE"
   echo "Created principals file for \$USER_NAME"
 fi
-ssh-keygen -s "\$CA_KEY" -I "hotbox-\${USER_NAME}-\$(date +%Y%m%d)" \\
-  -n "\$USER_NAME" -V "\$VALIDITY" "\$PUBKEY"
-echo "Certificate issued: \${PUBKEY%.pub}-cert.pub"
+# Restrict what the issued cert can do. Operator can loosen per-cert
+# by removing individual -O clear entries.
+ssh-keygen -s "\$CA_KEY" -I "hotbox-\${USER_NAME}-\$(date +%Y%m%d-%H%M%S)" \\
+  -n "\$USER_NAME" -V "\$VALIDITY" \\
+  -O clear \\
+  -O permit-pty \\
+  \${HOTBOX_SSH_CERT_OPTS:-} \\
+  "\$PUBKEY"
+echo "Certificate issued: \${PUBKEY%.pub}-cert.pub (validity \$VALIDITY)"
 SIGN_EOF
   chmod 0700 "$sign_helper"
   if sshd -t >/dev/null 2>&1; then
     systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null || true
   else
     log "[WARN] sshd -t failed after SSH CA config; reverting."
-    rm -f "$drop_dir/99-hotbox-ca.conf" 2>/dev/null || true
+    rm -f "$drop_dir/00-hotbox-ca.conf" "$drop_dir/99-hotbox-ca.conf" 2>/dev/null || true
     sed -i '/TrustedUserCAKeys/d;/AuthorizedPrincipalsFile/d' "$sshd_conf" 2>/dev/null || true
     return 0
   fi
@@ -3966,8 +4297,8 @@ setup_usb_control() {
     allow-hid-block-storage)
       # Start from currently connected devices; then block mass-storage class (0x08)
       usbguard generate-policy 2>/dev/null > /etc/usbguard/rules.conf || true
-      if ! grep -qE 'block.*"08"' /etc/usbguard/rules.conf 2>/dev/null; then
-        printf 'block if match-property "bInterfaceClass" "08"\n' >> /etc/usbguard/rules.conf
+      if ! grep -qE 'block with-interface match \{ 08:\*:\* \}' /etc/usbguard/rules.conf 2>/dev/null; then
+        printf 'block with-interface match { 08:*:* }\n' >> /etc/usbguard/rules.conf
       fi
       log "USB policy: HID/input devices allowed, mass storage blocked."
       ;;
@@ -4103,11 +4434,28 @@ setup_ssh_2fa() {
   local pam_sshd="/etc/pam.d/sshd"
   if [ -f "$pam_sshd" ]; then
     backup_file "$pam_sshd"
+    # No 'nullok' — an unenrolled user must NOT bypass 2FA. This forces
+    # enrollment before first login. Set HOTBOX_2FA_NULLOK=1 to override
+    # (staged rollout only, and REMOVE once all users enrolled).
+    local pam_line="auth required pam_google_authenticator.so"
+    [ "${HOTBOX_2FA_NULLOK:-0}" = "1" ] && pam_line="$pam_line nullok"
     if ! grep -q "pam_google_authenticator" "$pam_sshd"; then
-      echo "auth required pam_google_authenticator.so nullok" >> "$pam_sshd"
+      echo "$pam_line" >> "$pam_sshd"
     fi
   fi
   local sshd_conf="/etc/ssh/sshd_config"
+  local sshd_dropdir="/etc/ssh/sshd_config.d"
+  # Detect PasswordAuthentication=no in BOTH the main sshd_config and any
+  # drop-ins (hotbox itself writes 00-hotbox-hardening.conf into the drop-in
+  # dir). Grepping only sshd_config misses hotbox's own hardening drop-in
+  # and produces the "keyboard-interactive" alone downgrade.
+  _pw_auth_disabled() {
+    grep -qiE "^PasswordAuthentication[[:space:]]+no" "$sshd_conf" 2>/dev/null && return 0
+    if [ -d "$sshd_dropdir" ]; then
+      grep -rqiE "^PasswordAuthentication[[:space:]]+no" "$sshd_dropdir" 2>/dev/null && return 0
+    fi
+    return 1
+  }
   if [ -f "$sshd_conf" ]; then
     backup_file "$sshd_conf"
     local _set_param
@@ -4123,14 +4471,17 @@ setup_ssh_2fa() {
     # ChallengeResponseAuthentication is its deprecated alias (kept for older versions)
     _set_param KbdInteractiveAuthentication yes
     _set_param ChallengeResponseAuthentication yes
-    # If passwords are already disabled, require pubkey + TOTP; otherwise require TOTP only
-    if grep -qiE "^PasswordAuthentication[[:space:]]+no" "$sshd_conf" 2>/dev/null; then
-      _set_param AuthenticationMethods "publickey,keyboard-interactive"
-    else
-      _set_param AuthenticationMethods "keyboard-interactive"
+    # ALWAYS require publickey + TOTP. Falling back to 'keyboard-interactive'
+    # alone (as the old code did when PasswordAuthentication=no was not
+    # detected) allows pam_unix to accept the Unix password via the KI
+    # channel, silently bypassing the operator's PasswordAuthentication=no.
+    _set_param AuthenticationMethods "publickey,keyboard-interactive"
+    if ! _pw_auth_disabled; then
+      log "[WARN] PasswordAuthentication=no not detected; forcing it to prevent KI password fallback."
+      _set_param PasswordAuthentication no
     fi
   fi
-  # detect_service_name sets globals, not stdout — look up sshd service name directly
+  # detect_service_name sets globals, not stdout; look up sshd service name directly
   local _ssh_svc
   _ssh_svc=$(systemctl list-unit-files 2>/dev/null | awk '/^(ssh|sshd)\.service/{print $1; exit}')
   _ssh_svc="${_ssh_svc:-sshd}"
@@ -4138,7 +4489,7 @@ setup_ssh_2fa() {
     log "[WARN] Could not reload sshd after 2FA config; restart manually: systemctl restart $_ssh_svc"
   fi
   log "[IMPORTANT] SSH 2FA configured. Each user must run 'google-authenticator' once to enroll their TOTP key."
-  log "Until enrolled, 'nullok' allows pubkey-only login. Remove 'nullok' from $pam_sshd after all users are enrolled."
+  log "[IMPORTANT] Users without an enrolled TOTP key will be locked out. Enroll ALL users before disconnecting."
 }
 
 setup_suricata() {
@@ -4232,13 +4583,20 @@ setup_modsecurity() {
     log "[WARN] Neither nginx nor apache is installed; skipping ModSecurity setup."
     return 0
   fi
-  # Install OWASP CRS
+  # Install OWASP CRS. Pinned to a known-good tag by default so a
+  # coreruleset repo compromise doesn't ship arbitrary WAF rules to every
+  # hotbox-hardened server. Operators track their own upgrade cadence via
+  # OWASP_CRS_TAG (git tag) in a config file.
   local crs_dir="/etc/modsecurity/crs"
+  local crs_tag="${OWASP_CRS_TAG:-v4.7.0}"
   mkdir -p "$crs_dir"
   if command -v git >/dev/null 2>&1; then
     if [ ! -d "${crs_dir}/coreruleset" ]; then
-      git clone --depth=1 https://github.com/coreruleset/coreruleset.git "${crs_dir}/coreruleset" 2>/dev/null || \
-        log "[WARN] OWASP CRS git clone failed; download manually from https://coreruleset.org"
+      if ! git clone --depth=1 --branch "$crs_tag" \
+           https://github.com/coreruleset/coreruleset.git \
+           "${crs_dir}/coreruleset" 2>/dev/null; then
+        log "[WARN] OWASP CRS git clone (tag $crs_tag) failed; download manually from https://coreruleset.org"
+      fi
     fi
     if [ -f "${crs_dir}/coreruleset/crs-setup.conf.example" ] && \
        [ ! -f "${crs_dir}/coreruleset/crs-setup.conf" ]; then
@@ -4311,8 +4669,8 @@ setup_scheduled_audit() {
 # Hotbox scheduled audit cron wrapper
 set -euo pipefail
 REPORT_DIR="\${HOTBOX_AUDIT_REPORT_DIR:-/var/log/hotbox-audits}"
-EMAIL="\${HOTBOX_AUDIT_EMAIL:-${AUDIT_EMAIL}}"
-WEBHOOK="\${HOTBOX_AUDIT_WEBHOOK:-${AUDIT_WEBHOOK_URL}}"
+EMAIL="\${HOTBOX_AUDIT_EMAIL:-}"
+WEBHOOK="\${HOTBOX_AUDIT_WEBHOOK:-}"
 mkdir -p "\$REPORT_DIR"
 REPORT_FILE="\${REPORT_DIR}/hotbox-audit-\$(date +%Y%m%d_%H%M%S).json"
 # Run hotbox in audit mode and write JSON report
@@ -4333,16 +4691,30 @@ fi
 find "\$REPORT_DIR" -name "hotbox-audit-*.json" -mtime +30 -delete 2>/dev/null || true
 AUDITCRON_EOF
   chmod 0750 "$audit_script"
+  chown root:root "$audit_script" 2>/dev/null || true
+  # Write the webhook URL + email to a root-only env file (not cron.d), so
+  # non-root users can't grep them from /etc/cron.d.
+  local cron_env="/etc/hotbox/audit.env"
+  mkdir -p /etc/hotbox
+  chmod 0700 /etc/hotbox
+  chown root:root /etc/hotbox 2>/dev/null || true
+  ( umask 0077
+    cat > "$cron_env" <<ENVFILE
+HOTBOX_AUDIT_EMAIL="${_audit_email}"
+HOTBOX_AUDIT_WEBHOOK="${_audit_webhook}"
+ENVFILE
+  )
+  chmod 0600 "$cron_env"
+  chown root:root "$cron_env" 2>/dev/null || true
   local cron_file="/etc/cron.d/hotbox-scheduled-audit"
   cat > "$cron_file" <<CRON_EOF
 # Hotbox scheduled security audit (added by Hotbox)
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
-HOTBOX_AUDIT_EMAIL="${_audit_email}"
-HOTBOX_AUDIT_WEBHOOK="${_audit_webhook}"
-${AUDIT_SCHEDULE} root ${audit_script}
+${AUDIT_SCHEDULE} root . /etc/hotbox/audit.env && ${audit_script}
 CRON_EOF
   chmod 0644 "$cron_file"
+  chown root:root "$cron_file" 2>/dev/null || true
   log "Scheduled audit configured: cron='${AUDIT_SCHEDULE}' email='${_audit_email}'"
   # Mask token portion of webhook URL in logs (webhooks often embed auth tokens)
   local _webhook_log
@@ -4421,13 +4793,16 @@ run_audit() {
   echo ""
   echo "[ SSH ]"
   local sshd_conf="/etc/ssh/sshd_config"
+  local sshd_dropdir="/etc/ssh/sshd_config.d"
   if [ -f "$sshd_conf" ]; then
-    if grep -qiE "^PasswordAuthentication[[:space:]]+no" "$sshd_conf"; then
+    if grep -qiE "^PasswordAuthentication[[:space:]]+no" "$sshd_conf" 2>/dev/null || \
+       grep -rqiE "^PasswordAuthentication[[:space:]]+no" "$sshd_dropdir" 2>/dev/null; then
       _apass ssh "PasswordAuthentication disabled"
     else
       _afail ssh "PasswordAuthentication is not explicitly disabled"
     fi
-    if grep -qiE "^PermitRootLogin[[:space:]]+(no|prohibit-password|without-password)" "$sshd_conf"; then
+    if grep -qiE "^PermitRootLogin[[:space:]]+(no|prohibit-password|without-password)" "$sshd_conf" 2>/dev/null || \
+       grep -rqiE "^PermitRootLogin[[:space:]]+(no|prohibit-password|without-password)" "$sshd_dropdir" 2>/dev/null; then
       _apass ssh "PermitRootLogin restricted"
     else
       _awarn ssh "PermitRootLogin is not restricted"
@@ -4468,8 +4843,15 @@ run_audit() {
       *) _afail mac "SELinux: Disabled or unavailable" ;;
     esac
   elif command -v aa-status >/dev/null 2>&1; then
-    if aa-status --enabled 2>/dev/null; then
-      _apass mac "AppArmor: enabled"
+    # Parse the actual enforce-count from the aa-status header line:
+    #   "N profiles are in enforce mode." — extract N, not the line count.
+    local _aa_enforce
+    _aa_enforce=$(aa-status 2>/dev/null | awk '/profiles are in enforce mode/{print $1; exit}')
+    _aa_enforce="${_aa_enforce:-0}"
+    if [[ "$_aa_enforce" =~ ^[0-9]+$ ]] && [ "$_aa_enforce" -gt 0 ]; then
+      _apass mac "AppArmor: ${_aa_enforce} profile(s) in enforce mode"
+    elif aa-status --enabled 2>/dev/null; then
+      _awarn mac "AppArmor: loaded but no profiles in enforce mode (complain/disabled only)"
     else
       _awarn mac "AppArmor installed but not enabled"
     fi
@@ -4512,6 +4894,19 @@ run_audit() {
       _apass accounts "PASS_MAX_DAYS = $_maxdays"
     else
       _awarn accounts "PASS_MAX_DAYS = $_maxdays (recommend <= 90)"
+    fi
+    # Also check whether existing user accounts violate the policy — login.defs
+    # only affects newly-set passwords, so a PASS_MAX_DAYS=90 setting on a box
+    # with a two-year-old root password is meaningless.
+    if [ -r /etc/shadow ] && command -v awk >/dev/null 2>&1; then
+      local _today _stale
+      _today=$(( $(date +%s) / 86400 ))
+      _stale=$(awk -F: -v today="$_today" -v max="${_maxdays:-90}" \
+        '$3 ~ /^[0-9]+$/ && $3 > 0 && (today - $3) > max { c++ } END { print c+0 }' \
+        /etc/shadow 2>/dev/null)
+      if [ "${_stale:-0}" -gt 0 ]; then
+        _awarn accounts "${_stale} account(s) have passwords older than ${_maxdays:-90} days"
+      fi
     fi
   else
     _awarn accounts "PASS_MAX_DAYS not configured in /etc/login.defs"
@@ -4574,7 +4969,7 @@ run_audit() {
   local nopasswd_count
   nopasswd_count=$(grep -r 'NOPASSWD' /etc/sudoers /etc/sudoers.d/ 2>/dev/null | grep -v "^#" | wc -l)
   if [ "$nopasswd_count" -gt 0 ]; then
-    _awarn sudo "$nopasswd_count NOPASSWD sudo rule(s) found — review manually"
+    _awarn sudo "$nopasswd_count NOPASSWD sudo rule(s) found; review manually"
   else
     _apass sudo "No NOPASSWD rules in sudoers"
   fi
@@ -4630,15 +5025,31 @@ run_audit() {
   echo "[ Container hardening ]"
   if command -v docker >/dev/null 2>&1; then
     local _daemon_json="/etc/docker/daemon.json"
-    if [ -f "$_daemon_json" ] && grep -q '"icc".*false' "$_daemon_json" 2>/dev/null; then
-      _apass container "Docker daemon: icc=false configured"
+    if [ -f "$_daemon_json" ]; then
+      # Structural checks. Prefer jq when available (a comment/string containing
+      # the literal 'userns-remap' would defeat a plain grep).
+      local _icc _userns
+      if command -v jq >/dev/null 2>&1; then
+        _icc=$(jq -r '.icc // "unset"' "$_daemon_json" 2>/dev/null || echo unset)
+        _userns=$(jq -r '."userns-remap" // ""' "$_daemon_json" 2>/dev/null || echo "")
+      elif command -v python3 >/dev/null 2>&1; then
+        _icc=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("icc","unset"))' "$_daemon_json" 2>/dev/null || echo unset)
+        _userns=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("userns-remap",""))' "$_daemon_json" 2>/dev/null || echo "")
+      else
+        _icc="unset"; _userns=""
+      fi
+      if [ "$_icc" = "False" ] || [ "$_icc" = "false" ]; then
+        _apass container "Docker daemon: icc=false configured"
+      else
+        _awarn container "Docker installed but icc=false not set in /etc/docker/daemon.json"
+      fi
+      if [ -n "$_userns" ] && [ "$_userns" != "null" ]; then
+        _apass container "Docker daemon: userns-remap=$_userns configured"
+      else
+        _awarn container "Docker userns-remap not configured (privilege escalation risk)"
+      fi
     else
-      _awarn container "Docker installed but icc=false not set in /etc/docker/daemon.json"
-    fi
-    if [ -f "$_daemon_json" ] && grep -q '"userns-remap"' "$_daemon_json" 2>/dev/null; then
-      _apass container "Docker daemon: userns-remap configured"
-    else
-      _awarn container "Docker userns-remap not configured (privilege escalation risk)"
+      _awarn container "Docker installed but /etc/docker/daemon.json missing"
     fi
   else
     _apass container "Docker not installed (no container hardening needed)"
@@ -4646,7 +5057,7 @@ run_audit() {
 
   echo ""
   echo "[ Cloud metadata hardening ]"
-  if iptables -L OUTPUT 2>/dev/null | grep -q "169.254.169.254"; then
+  if iptables -n -L OUTPUT 2>/dev/null | grep -q "169.254.169.254"; then
     _apass cloud "IMDS (169.254.169.254) blocked in iptables OUTPUT"
   else
     _awarn cloud "No iptables rule blocking 169.254.169.254 (cloud IMDS accessible to all users)"
@@ -4777,6 +5188,9 @@ _write_json_report() {
   local ts
   ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
   local out="$REPORT_FILE"
+  # Delete any pre-existing symlink then create with restrictive mode before writing.
+  [ -L "$out" ] && rm -f "$out"
+  ( umask 0077; : > "$out" ) || { log "[ERROR] cannot create $out"; return 1; }
   {
     printf '{\n'
     printf '  "generated": "%s",\n' "$ts"
@@ -4802,6 +5216,8 @@ _write_html_report() {
   local ts
   ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
   local out="$REPORT_FILE"
+  [ -L "$out" ] && rm -f "$out"
+  ( umask 0077; : > "$out" ) || { log "[ERROR] cannot create $out"; return 1; }
   {
     cat <<HTML_HEADER
 <!DOCTYPE html>
@@ -4857,7 +5273,7 @@ HTML_HEADER
     done
     cat <<HTML_FOOTER
 </table>
-<footer>Generated by Hotbox &mdash; <a href="https://github.com/Martian1337/hotbox-test">github.com/Martian1337/hotbox-test</a></footer>
+<footer>Generated by Hotbox &mdash; <a href="https://github.com/Martian1337/hotbox">github.com/Martian1337/hotbox</a></footer>
 </body>
 </html>
 HTML_FOOTER
@@ -4865,9 +5281,41 @@ HTML_FOOTER
   log "HTML report written to $out"
 }
 
+_validate_report_path() {
+  # Refuse to write reports over system files or through symlinks.
+  # Called from _dispatch_report before any redirect.
+  local path="$1"
+  # Reject empty
+  [ -z "$path" ] && { log "[ERROR] --report path is empty"; return 1; }
+  # Reject known dangerous system files by exact match
+  case "$path" in
+    /etc/*|/boot/*|/dev/*|/proc/*|/sys/*|/var/log/wtmp|/var/log/btmp|/var/log/lastlog)
+      log "[ERROR] --report=$path refuses to write into system-critical path"
+      return 1 ;;
+  esac
+  # If the target exists and is a symlink, refuse (symlink-follow attack)
+  if [ -L "$path" ]; then
+    log "[ERROR] --report=$path is a symlink; refusing to follow"
+    return 1
+  fi
+  # Parent directory must exist and not be a symlink
+  local parent
+  parent=$(dirname -- "$path")
+  if [ -L "$parent" ]; then
+    log "[ERROR] --report parent directory $parent is a symlink; refusing"
+    return 1
+  fi
+  if [ ! -d "$parent" ]; then
+    log "[ERROR] --report parent directory $parent does not exist"
+    return 1
+  fi
+  return 0
+}
+
 _dispatch_report() {
   local pass="$1" warn="$2" fail="$3"
   shift 3
+  _validate_report_path "$REPORT_FILE" || return 0
   case "${REPORT_FILE##*.}" in
     html|htm) _write_html_report "$pass" "$warn" "$fail" "$@" ;;
     *)        _write_json_report "$pass" "$warn" "$fail" "$@" ;;
@@ -4883,7 +5331,7 @@ _hotbox_complete() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   local flags="--auto --dry-run --preflight-only --audit --harden --harden=ssh --harden=web --harden=both --profile= --config= --log-format= --report= --enable-redteam --generate-completion --help -a -ac -aw -nginx -apache -both -opsec -sg -h"
-  local profiles="cis-baseline web-baseline c2-baseline aws-baseline gcp-baseline docker-host"
+  local profiles="secure-baseline web-baseline c2-baseline aws-baseline gcp-baseline docker-host"
   local log_formats="text json"
   case "$prev" in
     --profile=*|--profile)
@@ -4910,6 +5358,11 @@ COMPLETION_EOF
 }
 
 main() {
+  # Reject shell-metacharacter injection in LOGFILE/BACKUP_DIR/ROLLBACK_SCRIPT
+  # BEFORE the first log write and before those values are interpolated into
+  # generated scripts.
+  _validate_runtime_paths
+
   # --c2-persist is the entry point for the systemd/cron persistence units.
   # It runs the user-provided hook at /etc/hotbox/c2-persist.sh (if any) and exits,
   # so the unit doesn't crash with "Unknown argument" on every boot.
@@ -4920,7 +5373,37 @@ main() {
   done
   if [ "$_is_persist" -eq 1 ]; then
     local hook="/etc/hotbox/c2-persist.sh"
+    local hook_dir="/etc/hotbox"
+    # Refuse to exec anything not owned by root and non-writable by others.
+    # This mirrors load_config_file's guard so an attacker who wrote to the
+    # hook cannot get root code exec at boot.
     if [ -x "$hook" ]; then
+      local owner mode dir_owner dir_mode
+      owner=$(stat -c '%u' "$hook" 2>/dev/null || echo -1)
+      mode=$(stat -c '%a' "$hook" 2>/dev/null || echo 777)
+      dir_owner=$(stat -c '%u' "$hook_dir" 2>/dev/null || echo -1)
+      dir_mode=$(stat -c '%a' "$hook_dir" 2>/dev/null || echo 777)
+      if [ "$owner" != "0" ] || [ "$dir_owner" != "0" ]; then
+        echo "[c2-persist] refusing $hook: not root-owned (file=$owner dir=$dir_owner)" >&2
+        exit 1
+      fi
+      case "$mode" in
+        700|500|750|550|755|755) : ;;
+        *)
+          # Anything writable by group or other is unsafe
+          if [ "${mode: -1}" -ge 2 ] 2>/dev/null || [ "${mode:1:1}" -ge 2 ] 2>/dev/null; then
+            echo "[c2-persist] refusing $hook: writable by group/other (mode=$mode)" >&2
+            exit 1
+          fi ;;
+      esac
+      case "$dir_mode" in
+        700|750|755) : ;;
+        *)
+          if [ "${dir_mode: -1}" -ge 2 ] 2>/dev/null || [ "${dir_mode:1:1}" -ge 2 ] 2>/dev/null; then
+            echo "[c2-persist] refusing $hook: dir $hook_dir writable by group/other (mode=$dir_mode)" >&2
+            exit 1
+          fi ;;
+      esac
       exec "$hook"
     fi
     echo "[c2-persist] No executable hook at $hook; nothing to do." >&2
@@ -5093,12 +5576,15 @@ main() {
       C2_STAGER_HOSTING="no"; C2_STAGER_FILE=""
       C2_LD_PRELOAD_HIDE="no"; C2_TRAFFIC_SHAPING="no"; C2_SHAPE_RATE=""; C2_MULTI_LISTENER="no"; C2_LISTENER_PORTS=""
     fi
-    # Ensure base C2 values exist in --auto (-a) mode for preflight checks
+    # Ensure base C2 values exist in --auto (-a) mode for preflight checks.
+    # Default to localhost-only binding: --auto should not open C2 to the world
+    # without an explicit operator decision. Set C2_LOCALONLY=no in a config
+    # file or via env to override.
     C2_PORT=${C2_PORT:-4444}
-    C2_LOCALONLY=${C2_LOCALONLY:-"no"}
+    C2_LOCALONLY=${C2_LOCALONLY:-"yes"}
   fi
 
-  echo "Welcome to Hotbox - Comprehensive Linux Server Hardening Script"
+  echo "Welcome to Hotbox - Linux Server Hardening Script"
   echo "----------------------------------------------------------------"
 
   # Informative messages about prompt skipping behavior based on flags
@@ -5352,7 +5838,7 @@ main() {
     setup_port_knocking
     obfuscate_c2_process
     setup_log_suppression
-    # Create the dedicated user BEFORE wiring persistence — the systemd unit
+    # Create the dedicated user BEFORE wiring persistence; the systemd unit
     # written by setup_c2_persistence references User=${C2_USER:-root}.
     setup_c2_user
     setup_c2_persistence
@@ -5387,6 +5873,12 @@ main() {
 
   # Main global steps (skip when -sg)
   if [ "$SKIP_GLOBALS" -eq 0 ]; then
+    # Package integrity FIRST so all subsequent install_packages calls run
+    # under the hardened apt/dnf/pacman config. Enforcing it at the end
+    # (previous behavior) meant hotbox's own installs of auditd/fail2ban/
+    # nginx/wireguard/suricata all proceeded under whatever lax pre-existing
+    # policy the box had.
+    setup_package_integrity
     setup_firewall
     setup_fail2ban
     # Apply SSH hardening in common phase if requested and not in harden-only path
@@ -5408,7 +5900,6 @@ main() {
     setup_ntp_hardening
     setup_dns_security
     setup_ssh_ca
-    setup_package_integrity
     setup_usb_control
     setup_suricata
     setup_modsecurity
@@ -5425,16 +5916,16 @@ main() {
     setup_patchme_purgeme
   fi
 
-  # Scheduled audit and Lynis run last — they inspect the final state
+  # Scheduled audit and Lynis run last; they inspect the final state
   setup_scheduled_audit
 
-  # Lynis runs last — it audits the final state after all hardening
+  # Lynis runs last; it audits the final state after all hardening
   setup_lynis
 
   # Egress filtering MUST be the last firewall change. It locks OUTPUT to
   # DROP with only DNS/loopback/established allowed, which kills package
   # installs and blocklist downloads. Run it after setup_fail2ban,
-  # setup_auditd, apply_ip_blocklists, and setup_patchme_purgeme — all
+  # setup_auditd, apply_ip_blocklists, and setup_patchme_purgeme; all
   # of which may call install_packages or curl the internet.
   if [ "$SKIP_GLOBALS" -eq 0 ] && [[ "$SERVER_MODE" == "c2" || "$SERVER_MODE" == "both" ]]; then
     setup_egress_filtering

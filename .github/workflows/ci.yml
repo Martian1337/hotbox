@@ -66,11 +66,11 @@ jobs:
         run: bash hotbox.sh --dry-run --c2-persist
       - name: --harden=ssh --dry-run
         run: bash hotbox.sh --harden=ssh --dry-run
-      - name: --profile=cis-baseline --dry-run
+      - name: --profile=secure-baseline --dry-run
         # Profile-driven dry run should never need network and never exit non-zero
         # on a fresh container. Skip the network preflight by running --harden,
         # then verify the profile flag itself parses cleanly with --preflight-only.
-        run: bash hotbox.sh --profile=cis-baseline --preflight-only || true
+        run: bash hotbox.sh --profile=secure-baseline --preflight-only || true
       - name: --config sourcing
         run: |
           cp hotbox.conf.example /tmp/h.conf
