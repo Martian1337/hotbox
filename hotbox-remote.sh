@@ -1,5 +1,5 @@
 #!/bin/bash
-# Hotbox Remote — apply hotbox hardening across multiple hosts via SSH
+# Hotbox Remote: apply hotbox hardening across multiple hosts via SSH
 # Author: Martian1337
 # License: MIT
 #
@@ -95,7 +95,7 @@ fi
 # To trust first-time connections explicitly, set HOTBOX_TRUST_NEW_HOSTS=yes.
 _strict="${HOTBOX_TRUST_NEW_HOSTS:-no}"
 if [ "$_strict" = "yes" ]; then
-  echo "[WARN] HOTBOX_TRUST_NEW_HOSTS=yes — host keys will be accepted on first connection (MITM risk)" >&2
+  echo "[WARN] HOTBOX_TRUST_NEW_HOSTS=yes; host keys will be accepted on first connection (MITM risk)" >&2
   _strict_opt="accept-new"
 else
   _strict_opt="yes"

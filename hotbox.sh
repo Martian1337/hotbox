@@ -85,7 +85,7 @@ REPORT_FILE=${REPORT_FILE:-""}
 
 # Gate for the "red team" / offensive-tradecraft features (LD_PRELOAD process
 # hiding, domain fronting, stager hosting, log suppression, process name
-# obfuscation, traffic shaping). Off by default — these features have no
+# obfuscation, traffic shaping). Off by default; these features have no
 # place on a normal hardened server and reading "Hotbox" as a benign tool
 # requires them to be opt-in. Enable with --enable-redteam or set
 # HOTBOX_ENABLE_REDTEAM=1.
@@ -243,7 +243,7 @@ detect_pkg_manager() {
 # --- Help menu ---
 print_help() {
   cat <<EOF
-Hotbox - Comprehensive Linux Server Hardening Script
+Hotbox - Linux Server Hardening Script
 
 Usage:
   sudo ./hotbox.sh [flags]
@@ -258,7 +258,7 @@ Modes:
 
 Presets:
   --profile=NAME            Apply a named preset before parsing other flags.
-                            Available: cis-baseline, web-baseline, c2-baseline,
+                            Available: secure-baseline, web-baseline, c2-baseline,
                             aws-baseline, gcp-baseline, docker-host.
                             Combine with --enable-redteam to opt into advanced
                             C2 tradecraft features.
@@ -298,7 +298,7 @@ Examples:
   sudo ./hotbox.sh --auto
   sudo ./hotbox.sh -aw -nginx
   sudo ./hotbox.sh -ac
-  sudo ./hotbox.sh --profile=cis-baseline --dry-run
+  sudo ./hotbox.sh --profile=secure-baseline --dry-run
   sudo ./hotbox.sh --config=/etc/hotbox/hotbox.conf
   sudo ./hotbox.sh -ac --enable-redteam
   sudo ./hotbox.sh --auto --log-format=json
@@ -313,7 +313,6 @@ EOF
 
 
 install_packages() {
-  # Installs packages with appropriate package manager
   local packages=("$@")
   case "$PKG_MGR" in
     apt)
@@ -2695,8 +2694,7 @@ setup_c2_dynamic_portfwd() {
 # Post-run summary of services and ports
 #############################################
 print_hardening_summary() {
-  # Emit a structured build-completion table for every module that was configured.
-  # Uses only the flag variables — does not probe the live system (that's run_audit).
+  # Uses only flag variables; does not probe the live system (that's run_audit).
   local _on="[+]" _off="[-]"
   local _w=22  # label column width
 
@@ -2712,7 +2710,7 @@ print_hardening_summary() {
 
   echo ""
   echo "╔══════════════════════════════════════════════════════════════╗"
-  printf  "║  %-60s  ║\n" "Hotbox Build Complete — Hardening Status"
+  printf  "║  %-60s  ║\n" "Hotbox Build Complete | Hardening Status"
   echo "╚══════════════════════════════════════════════════════════════╝"
   echo ""
 
@@ -2820,7 +2818,7 @@ print_hardening_summary() {
     _hrow "$_off" "WireGuard VPN"     "disabled"
   fi
   if [ "${ENABLE_SSH_2FA:-no}" = "yes" ]; then
-    _hrow "$_on"  "SSH 2FA (TOTP)"    "pam_google_authenticator — users must run google-authenticator"
+    _hrow "$_on"  "SSH 2FA (TOTP)"    "pam_google_authenticator (users must run google-authenticator)"
   else
     _hrow "$_off" "SSH 2FA (TOTP)"    "disabled"
   fi
@@ -3137,7 +3135,7 @@ load_config_file() {
   [ -z "$f" ] && return 0
   [ ! -f "$f" ] && error "--config: file not found: $f"
   [ ! -r "$f" ] && error "--config: file not readable: $f"
-  # Enforce root ownership and no group/world write — the file is sourced as
+  # Enforce root ownership and no group/world write; the file is sourced as
   # shell code with root privileges, so a writable config is a root backdoor.
   local _owner _perms
   _owner=$(stat -c '%u' "$f" 2>/dev/null || stat -f '%u' "$f" 2>/dev/null || echo "unknown")
@@ -3158,7 +3156,7 @@ load_config_file() {
 apply_profile() {
   local name="$1"
   case "$name" in
-    cis-baseline)
+    secure-baseline)
       # Safe, broadly-applicable hardening baseline. No C2, no web.
       SERVER_MODE="${SERVER_MODE:-}"   # leave unset → prompts for mode if interactive
       [ -z "$SERVER_MODE" ] && SERVER_MODE="web"  # baseline doesn't need C2
@@ -3170,7 +3168,7 @@ apply_profile() {
       ENABLE_PURGEME="no"
       HOTBOX_PROFILE_REQUESTS_HARDEN="ssh"
       SKIP_PROMPTS=1; SKIP_WEB_PROMPTS=1; SKIP_C2_PROMPTS=1; SKIP_OPSEC_PROMPTS=1
-      log "Applied profile: cis-baseline (firewall, SSH hardening, fail2ban, auditd, /tmp hardening, PatchMe)"
+      log "Applied profile: secure-baseline (firewall, SSH hardening, fail2ban, auditd, /tmp hardening, PatchMe)"
       ;;
     web-baseline)
       SERVER_MODE="web"
@@ -3235,10 +3233,10 @@ apply_profile() {
       HOTBOX_DOCKER_HOST="yes"   # tells kernel hardening to skip ip_forward restriction
       HOTBOX_PROFILE_REQUESTS_HARDEN="ssh"
       SKIP_PROMPTS=1; SKIP_WEB_PROMPTS=1; SKIP_C2_PROMPTS=1; SKIP_OPSEC_PROMPTS=1
-      log "Applied profile: docker-host (kernel, SSH, fail2ban, auditd, /tmp, accounts, sudo, auto-updates — Docker-safe)"
+      log "Applied profile: docker-host (kernel, SSH, fail2ban, auditd, /tmp, accounts, sudo, auto-updates; Docker-safe)"
       ;;
     *)
-      error "Unknown profile: $name (available: cis-baseline, web-baseline, c2-baseline, aws-baseline, gcp-baseline, docker-host)"
+      error "Unknown profile: $name (available: secure-baseline, web-baseline, c2-baseline, aws-baseline, gcp-baseline, docker-host)"
       ;;
   esac
 }
@@ -3614,8 +3612,7 @@ setup_container_hardening() {
   local daemon_json="/etc/docker/daemon.json"
   mkdir -p /etc/docker
   [ -f "$daemon_json" ] && backup_file "$daemon_json"
-  # Note: "live-restore" is incompatible with "userns-remap" (Docker refuses to start with both).
-  # Note: "no-new-privileges" is a container runtime option, not a valid daemon.json key.
+  # live-restore + userns-remap are mutually exclusive in Docker; no-new-privileges is a container flag, not a daemon key.
   if [ -f "$daemon_json" ] && command -v python3 >/dev/null 2>&1; then
     python3 - "$daemon_json" <<'PY_EOF' > "${daemon_json}.hotbox_tmp" && mv "${daemon_json}.hotbox_tmp" "$daemon_json" || true
 import json, sys
@@ -4174,7 +4171,7 @@ setup_ssh_2fa() {
       _set_param AuthenticationMethods "keyboard-interactive"
     fi
   fi
-  # detect_service_name sets globals, not stdout — look up sshd service name directly
+  # detect_service_name sets globals, not stdout; look up sshd service name directly
   local _ssh_svc
   _ssh_svc=$(systemctl list-unit-files 2>/dev/null | awk '/^(ssh|sshd)\.service/{print $1; exit}')
   _ssh_svc="${_ssh_svc:-sshd}"
@@ -4625,7 +4622,7 @@ run_audit() {
   local nopasswd_count
   nopasswd_count=$(grep -r 'NOPASSWD' /etc/sudoers /etc/sudoers.d/ 2>/dev/null | grep -v "^#" | wc -l)
   if [ "$nopasswd_count" -gt 0 ]; then
-    _awarn sudo "$nopasswd_count NOPASSWD sudo rule(s) found — review manually"
+    _awarn sudo "$nopasswd_count NOPASSWD sudo rule(s) found; review manually"
   else
     _apass sudo "No NOPASSWD rules in sudoers"
   fi
@@ -4934,7 +4931,7 @@ _hotbox_complete() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   local flags="--auto --dry-run --preflight-only --audit --harden --harden=ssh --harden=web --harden=both --profile= --config= --log-format= --report= --enable-redteam --generate-completion --help -a -ac -aw -nginx -apache -both -opsec -sg -h"
-  local profiles="cis-baseline web-baseline c2-baseline aws-baseline gcp-baseline docker-host"
+  local profiles="secure-baseline web-baseline c2-baseline aws-baseline gcp-baseline docker-host"
   local log_formats="text json"
   case "$prev" in
     --profile=*|--profile)
@@ -5149,7 +5146,7 @@ main() {
     C2_LOCALONLY=${C2_LOCALONLY:-"no"}
   fi
 
-  echo "Welcome to Hotbox - Comprehensive Linux Server Hardening Script"
+  echo "Welcome to Hotbox - Linux Server Hardening Script"
   echo "----------------------------------------------------------------"
 
   # Informative messages about prompt skipping behavior based on flags
@@ -5403,7 +5400,7 @@ main() {
     setup_port_knocking
     obfuscate_c2_process
     setup_log_suppression
-    # Create the dedicated user BEFORE wiring persistence — the systemd unit
+    # Create the dedicated user BEFORE wiring persistence; the systemd unit
     # written by setup_c2_persistence references User=${C2_USER:-root}.
     setup_c2_user
     setup_c2_persistence
@@ -5476,16 +5473,16 @@ main() {
     setup_patchme_purgeme
   fi
 
-  # Scheduled audit and Lynis run last — they inspect the final state
+  # Scheduled audit and Lynis run last; they inspect the final state
   setup_scheduled_audit
 
-  # Lynis runs last — it audits the final state after all hardening
+  # Lynis runs last; it audits the final state after all hardening
   setup_lynis
 
   # Egress filtering MUST be the last firewall change. It locks OUTPUT to
   # DROP with only DNS/loopback/established allowed, which kills package
   # installs and blocklist downloads. Run it after setup_fail2ban,
-  # setup_auditd, apply_ip_blocklists, and setup_patchme_purgeme — all
+  # setup_auditd, apply_ip_blocklists, and setup_patchme_purgeme; all
   # of which may call install_packages or curl the internet.
   if [ "$SKIP_GLOBALS" -eq 0 ] && [[ "$SERVER_MODE" == "c2" || "$SERVER_MODE" == "both" ]]; then
     setup_egress_filtering

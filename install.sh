@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/Martian1337/hotbox-test/main/install.sh | sudo bash
 #
 # Downloads hotbox.sh to /usr/local/sbin/hotbox, makes it executable, and
-# prints a "you're ready" message. Does NOT run hotbox.sh — that's an
+# prints a "you're ready" message. Does NOT run hotbox.sh; that's an
 # explicit follow-on step so an unsuspecting user can't run `curl | bash`
 # and find their firewall rewritten.
 
@@ -66,5 +66,5 @@ echo
 echo "Next steps:"
 echo "  sudo $DEST --help"
 echo "  sudo $DEST --preflight-only            # validate environment, no changes"
-echo "  sudo $DEST --profile=cis-baseline --dry-run"
+echo "  sudo $DEST --profile=secure-baseline --dry-run"
 echo

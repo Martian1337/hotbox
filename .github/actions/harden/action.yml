@@ -3,7 +3,7 @@ description: 'Run hotbox hardening on the current runner. Useful for self-hosted
 
 inputs:
   profile:
-    description: 'Named profile to apply (cis-baseline, web-baseline, aws-baseline, gcp-baseline, docker-host). Leave blank to use flag-based config.'
+    description: 'Named profile to apply (secure-baseline, web-baseline, aws-baseline, gcp-baseline, docker-host). Leave blank to use flag-based config.'
     required: false
     default: ''
   flags:
