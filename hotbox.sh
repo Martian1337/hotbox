@@ -1074,7 +1074,7 @@ create_rollback_script() {
   # escape the double quotes when the rollback script is sourced later.
   local _bdir_q
   _bdir_q=$(printf '%q' "$BACKUP_DIR")
-  # Refuse to follow a symlink — a pre-planted symlink at $ROLLBACK_SCRIPT
+  # Refuse to follow a symlink; a pre-planted symlink at $ROLLBACK_SCRIPT
   # would let an attacker overwrite the target as root.
   if [ -L "$ROLLBACK_SCRIPT" ]; then
     rm -f "$ROLLBACK_SCRIPT"
@@ -2260,7 +2260,7 @@ apply_ip_blocklists() {
 
     # Create ipset sets and wire them into iptables INPUT.
     # Insert at position 3 so `-i lo -j ACCEPT` (pos 1) and
-    # `ESTABLISHED,RELATED -j ACCEPT` (pos 2) still match first — a false-positive
+    # `ESTABLISHED,RELATED -j ACCEPT` (pos 2) still match first; a false-positive
     # in a downloaded blocklist that happened to contain the admin's egress IP
     # would otherwise sever the live SSH session before conntrack could match.
     run_cmd ipset create spamhaus-drop hash:net -exist
@@ -2602,7 +2602,7 @@ setup_acme_cert() {
 # 7. Remote Logging/Alerting.
 # Defaults to TCP forwarding (@@) for reliability + integrity; set
 # C2_LOG_REMOTE_PROTO=udp to fall back to legacy UDP syslog (unauth,
-# unencrypted, spoofable — not recommended).
+# unencrypted, spoofable; not recommended).
 setup_remote_logging() {
   if [ "$C2_REMOTE_LOGGING" = "yes" ]; then
     local rhost="$C2_LOG_REMOTE_HOST"
@@ -2734,7 +2734,7 @@ obfuscate_c2_process() {
 
 # 4. Egress filtering (block all outbound except established + DNS + loopback).
 # DNS is restricted to configured resolvers (EGRESS_DNS_RESOLVERS, space-separated
-# IPs). Default: Cloudflare 1.1.1.1 + Quad9 9.9.9.9 — same as the DNS-security
+# IPs). Default: Cloudflare 1.1.1.1 + Quad9 9.9.9.9; same as the DNS-security
 # module defaults. Allowing DNS to arbitrary destinations enables trivial
 # DNS-tunnel exfiltration for any implant that lands on the host.
 setup_egress_filtering() {
@@ -3170,7 +3170,7 @@ print_hardening_summary() {
     _hrow "$_off" "Lynis audit"       "disabled"
   fi
   if [ "${ENABLE_SCHEDULED_AUDIT:-no}" = "yes" ]; then
-    _hrow "$_on"  "Scheduled audit"   "${AUDIT_SCHEDULE:-0 6 * * 1} | report → ${AUDIT_EMAIL:-root}"
+    _hrow "$_on"  "Scheduled audit"   "${AUDIT_SCHEDULE:-0 6 * * 1} | report -> ${AUDIT_EMAIL:-root}"
   else
     _hrow "$_off" "Scheduled audit"   "disabled"
   fi
@@ -3276,10 +3276,10 @@ summarize_services_ports() {
       echo "C2 reverse proxy: http://$SERVER_HOST:${C2_PROXY_PORT:-unset}/ -> 127.0.0.1:${C2_PROXY_BACKEND_PORT:-unset}"
     fi
     if [ "${C2_DOMAIN_FRONTING:-no}" = "yes" ]; then
-      echo "C2 domain fronting: https://${C2_FRONT_DOMAIN:-unset}/ (443 → 127.0.0.1:${C2_PORT:-unset})"
+      echo "C2 domain fronting: https://${C2_FRONT_DOMAIN:-unset}/ (443 -> 127.0.0.1:${C2_PORT:-unset})"
     fi
     if [ "${C2_PROXY_RELAY:-no}" = "yes" ]; then
-      echo "C2 proxy relay: tcp://$SERVER_HOST:${C2_PROXY_PORT:-unset} → 127.0.0.1:${C2_PORT:-unset}"
+      echo "C2 proxy relay: tcp://$SERVER_HOST:${C2_PROXY_PORT:-unset} -> 127.0.0.1:${C2_PORT:-unset}"
     fi
     if [ "${C2_MULTI_LISTENER:-no}" = "yes" ] && [ -n "${C2_LISTENER_PORTS:-}" ]; then
       echo "C2 extra listeners: ${C2_LISTENER_PORTS}"
@@ -3319,10 +3319,10 @@ summarize_services_ports() {
       printf "%-18s | %s\n" "C2 reverse proxy" "http://$SERVER_HOST:${C2_PROXY_PORT:-unset}/ -> 127.0.0.1:${C2_PROXY_BACKEND_PORT:-unset}"
     fi
     if [ "${C2_DOMAIN_FRONTING:-no}" = "yes" ]; then
-      printf "%-18s | %s\n" "C2 fronting" "https://${C2_FRONT_DOMAIN:-unset}/ (443 → 127.0.0.1:${C2_PORT:-unset})"
+      printf "%-18s | %s\n" "C2 fronting" "https://${C2_FRONT_DOMAIN:-unset}/ (443 -> 127.0.0.1:${C2_PORT:-unset})"
     fi
     if [ "${C2_PROXY_RELAY:-no}" = "yes" ]; then
-      printf "%-18s | %s\n" "C2 proxy relay" "tcp://$SERVER_HOST:${C2_PROXY_PORT:-unset} → 127.0.0.1:${C2_PORT:-unset}"
+      printf "%-18s | %s\n" "C2 proxy relay" "tcp://$SERVER_HOST:${C2_PROXY_PORT:-unset} -> 127.0.0.1:${C2_PORT:-unset}"
     fi
     if [ "${C2_MULTI_LISTENER:-no}" = "yes" ] && [ -n "${C2_LISTENER_PORTS:-}" ]; then
       printf "%-18s | %s\n" "C2 extra listeners" "${C2_LISTENER_PORTS}"
@@ -3462,7 +3462,7 @@ apply_profile() {
   case "$name" in
     secure-baseline)
       # Safe, broadly-applicable hardening baseline. No C2, no web.
-      SERVER_MODE="${SERVER_MODE:-}"   # leave unset → prompts for mode if interactive
+      SERVER_MODE="${SERVER_MODE:-}"   # leave unset -> prompts for mode if interactive
       [ -z "$SERVER_MODE" ] && SERVER_MODE="web"  # baseline doesn't need C2
       INSTALL_NGINX="no"; INSTALL_APACHE="no"
       ENABLE_AUDITD="yes"
@@ -3540,7 +3540,7 @@ apply_profile() {
       log "Applied profile: docker-host (kernel, SSH, fail2ban, auditd, /tmp, accounts, sudo, auto-updates; Docker-safe)"
       ;;
     *)
-      # Not a built-in — try a user-supplied plugin.
+      # Not a built-in; try a user-supplied plugin.
       # Plugins live at $HOTBOX_PROFILE_DIR/<name>.conf (default /etc/hotbox/profiles.d)
       # and are shell fragments that set the same variables a built-in profile
       # would. They are sourced with the same root-owned + non-world-writable
@@ -4369,12 +4369,9 @@ APT_EOF
   esac
 }
 
-# ---- SBOM (Software Bill of Materials) ----
-# Emits a JSON snapshot of every installed package + kernel + host id.
-# Establishes a baseline on first run; `run_audit` compares later snapshots
-# against the baseline and reports drift. Prefers `syft` when installed
-# (proper CycloneDX output); otherwise falls back to a native package-manager
-# listing wrapped in a small JSON envelope.
+# SBOM: JSON snapshot of installed packages, kernel, host id. First run
+# writes baseline.json; later runs diff against it via run_audit. Uses syft
+# if present, else native dpkg/rpm/pacman listing.
 _sbom_native_snapshot() {
   local out="$1"
   local ts host kernel pkg_list_tmp
@@ -4614,7 +4611,7 @@ setup_ssh_2fa() {
   local pam_sshd="/etc/pam.d/sshd"
   if [ -f "$pam_sshd" ]; then
     backup_file "$pam_sshd"
-    # No 'nullok' — an unenrolled user must NOT bypass 2FA. This forces
+    # No 'nullok'; an unenrolled user must NOT bypass 2FA. This forces
     # enrollment before first login. Set HOTBOX_2FA_NULLOK=1 to override
     # (staged rollout only, and REMOVE once all users enrolled).
     local pam_line="auth required pam_google_authenticator.so"
@@ -5024,7 +5021,7 @@ run_audit() {
     esac
   elif command -v aa-status >/dev/null 2>&1; then
     # Parse the actual enforce-count from the aa-status header line:
-    #   "N profiles are in enforce mode." — extract N, not the line count.
+    #   "N profiles are in enforce mode."; extract N, not the line count.
     local _aa_enforce
     _aa_enforce=$(aa-status 2>/dev/null | awk '/profiles are in enforce mode/{print $1; exit}')
     _aa_enforce="${_aa_enforce:-0}"
@@ -5075,7 +5072,7 @@ run_audit() {
     else
       _awarn accounts "PASS_MAX_DAYS = $_maxdays (recommend <= 90)"
     fi
-    # Also check whether existing user accounts violate the policy — login.defs
+    # Also check whether existing user accounts violate the policy; login.defs
     # only affects newly-set passwords, so a PASS_MAX_DAYS=90 setting on a box
     # with a two-year-old root password is meaningless.
     if [ -r /etc/shadow ] && command -v awk >/dev/null 2>&1; then

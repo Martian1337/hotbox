@@ -1,11 +1,11 @@
-# Hotbox — Linux Server Hardening Script
+# Hotbox: Linux Server Hardening Script
 
 [![CI](https://github.com/Martian1337/hotbox/actions/workflows/ci.yml/badge.svg)](https://github.com/Martian1337/hotbox/actions/workflows/ci.yml)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-**Hotbox** is a single-file Bash hardening script for Linux servers. It configures firewalls, SSH hardening, fail2ban, auditd, kernel sysctl hardening, AppArmor/SELinux, account policies, sudo hardening, WireGuard VPN, SSH two-factor auth, Suricata IDS, ModSecurity WAF, file integrity monitoring, rootkit scanning, automatic security updates, and — optionally — a C2 infrastructure layer for authorized red-team engagements. Everything is controlled through flags, environment variables, or a config file; no build step required.
+**Hotbox** is a single-file Bash hardening script for Linux servers. It configures firewalls, SSH hardening, fail2ban, auditd, kernel sysctl hardening, AppArmor/SELinux, account policies, sudo hardening, WireGuard VPN, SSH two-factor auth, Suricata IDS, ModSecurity WAF, file integrity monitoring, rootkit scanning, automatic security updates, and; optionally; a C2 infrastructure layer for authorized red-team engagements. Everything is controlled through flags, environment variables, or a config file; no build step required.
 
-Tested on: Ubuntu 22.04/24.04 · Debian 12 · Fedora 40 · Rocky Linux 9 · Arch Linux
+Tested on: Ubuntu 22.04/24.04, Debian 12, Fedora 40, Rocky Linux 9, Arch Linux.
 
 ## Quickstart
 
@@ -42,7 +42,7 @@ See [`hotbox.conf.example`](hotbox.conf.example) for every available variable.
 | `--dry-run` | | Print every action that would run, without executing it |
 | `--profile=NAME` | | Load a named preset before parsing other flags |
 | `--config=FILE` | | Source a shell config file before parsing flags; sets variable defaults that flags still override |
-| `--log-format=FORMAT` | | `text` (default) or `json` — JSON emits one `{"ts","level","msg"}` object per line |
+| `--log-format=FORMAT` | | `text` (default) or `json`; JSON emits one `{"ts","level","msg"}` object per line |
 | `--enable-redteam` | | Opt-in to advanced offensive-tradecraft features (see [Red-team features](#red-team-features)) |
 | `--audit` | | Inspect current hardening state; print PASS/WARN/FAIL per control without making changes |
 | `--report=FILE` | | Write an audit report to FILE after `--audit` or any run; `.json` or `.html` extension auto-selects format |
@@ -62,7 +62,7 @@ Environment overrides (all are also accepted in a `--config` file):
 | `SSH_ALLOWED_IP` | `127.0.0.1` | CIDR or IP that may reach SSH |
 | `FIREWALL_BACKEND` | `iptables` | `iptables` or `ufw` |
 | `IPV6_ENABLED` | `yes` | Apply IPv6 firewall rules |
-| `ENABLE_KERNEL_HARDENING` | `no` | sysctl hardening (ASLR, syncookies, rp_filter, dmesg_restrict, …) |
+| `ENABLE_KERNEL_HARDENING` | `no` | sysctl hardening (ASLR, syncookies, rp_filter, dmesg_restrict, ...) |
 | `ENABLE_MAC` | `no` | AppArmor enforcing (Debian/Arch) or SELinux enforcing (RHEL) |
 | `ENABLE_ACCOUNT_HARDENING` | `no` | PAM password quality, aging (90-day max), lockout (deny=5) |
 | `ENABLE_AIDE` | `no` | AIDE file integrity baseline + weekly cron check |
@@ -172,7 +172,7 @@ hotbox-fleet.sh --input=/var/log/hotbox-audits --output=/srv/www/hotbox.html
 hotbox-fleet.sh --fetch --hosts=web1,web2,db1 --user=ops --output=fleet.html
 ```
 
-The dashboard is a single static HTML file — publish it via nginx, GitHub Pages, an internal wiki, or just email it. Runs cleanly with only `jq` as a dependency (falls back to naive JSON parsing without it, at reduced detail).
+The dashboard is a single static HTML file; publish it via nginx, GitHub Pages, an internal wiki, or just email it. Runs cleanly with only `jq` as a dependency (falls back to naive JSON parsing without it, at reduced detail).
 
 ## Immutable OS support
 
@@ -257,11 +257,11 @@ Build a distributable `.deb` or `.rpm` from the working tree (no source archive 
 ```bash
 # Debian/Ubuntu .deb  (requires dpkg-deb)
 make deb
-# → dist/hotbox_20260101.120000_all.deb
+# -> dist/hotbox_20260101.120000_all.deb
 
 # RPM  (requires rpm-build)
 make rpm
-# → dist/hotbox-20260101.120000-1.noarch.rpm
+# -> dist/hotbox-20260101.120000-1.noarch.rpm
 
 # Remove build artifacts
 make clean
@@ -284,7 +284,7 @@ sudo hotbox --preflight-only
 ---
 
 <details>
-<summary><strong>Features</strong> — click to expand</summary>
+<summary><strong>Features</strong></summary>
 
 ## Features
 
@@ -423,7 +423,7 @@ sudo hotbox --profile=secure-baseline --log-format=json 2>&1 | tee /var/log/hotb
 </details>
 
 <details>
-<summary><strong>C2 Mode</strong> — click to expand</summary>
+<summary><strong>C2 Mode</strong></summary>
 
 ## C2 Mode
 
@@ -431,16 +431,16 @@ Select C2 mode interactively or via `-ac` / `--profile=c2-baseline`. The followi
 
 - **Port selection** and optional randomization (`C2_RANDOMIZE_PORT=yes`)
 - **Localhost-only binding** (`C2_LOCALONLY=yes`)
-- **Port knocking** via knockd — configure a door-knock sequence to open the C2 port on demand
-- **Persistence** — systemd unit or `@reboot` cron that re-invokes `hotbox.sh --c2-persist`, which execs `/etc/hotbox/c2-persist.sh`
+- **Port knocking** via knockd; configure a door-knock sequence to open the C2 port on demand
+- **Persistence**; systemd unit or `@reboot` cron that re-invokes `hotbox.sh --c2-persist`, which execs `/etc/hotbox/c2-persist.sh`
   - You must create that hook yourself with the commands to start your listener; `chmod +x` it
   - Hotbox does not ship a listener
 - **Dedicated service user** for the C2 process
 - **Self-signed TLS** generated when cert paths are not provided
-- **Reverse proxy** — Nginx frontend with optional healthcheck endpoint
-- **Dynamic port forwarding** — iptables DNAT with idempotent comment tags
-- **Egress filtering** — block outbound except explicitly allowed destinations
-- **Remote logging** — forward syslog to a remote host
+- **Reverse proxy**; Nginx frontend with optional healthcheck endpoint
+- **Dynamic port forwarding**; iptables DNAT with idempotent comment tags
+- **Egress filtering**; block outbound except explicitly allowed destinations
+- **Remote logging**; forward syslog to a remote host
 
 Red-team additions (require `--enable-redteam`):
 - LD_PRELOAD process hiding, domain fronting, stager hosting, process name obfuscation, traffic shaping, log suppression
@@ -449,7 +449,7 @@ Red-team additions (require `--enable-redteam`):
 
 ```bash
 # Interactive
-sudo hotbox            # choose C2 or Both → enter port at prompt
+sudo hotbox            # choose C2 or Both -> enter port at prompt
 
 # Non-interactive
 sudo C2_PORT=5555 hotbox -ac
@@ -465,7 +465,7 @@ sudo hotbox --config=/etc/hotbox/hotbox.conf -ac
 </details>
 
 <details>
-<summary><strong>Automation flags (CI-friendly)</strong> — click to expand</summary>
+<summary><strong>Automation flags (CI-friendly)</strong></summary>
 
 ## Automation flags
 
@@ -473,7 +473,7 @@ Module-specific flags skip prompts only for that module. Combine with `--auto` f
 
 | Flag | What it skips |
 |---|---|
-| `--auto` / `-a` | Everything — mode=both, nginx+apache, all defaults |
+| `--auto` / `-a` | Everything; mode=both, nginx+apache, all defaults |
 | `-aw [-nginx\|-apache\|-both]` | Web prompts only |
 | `-ac` | C2 prompts only (defaults: port 4444, not localhost-only) |
 | `-opsec` | PatchMe/PurgeMe prompts (default weekly schedules) |
@@ -521,7 +521,7 @@ sudo SUMMARY_HOST_OVERRIDE=203.0.113.10 hotbox --auto
 </details>
 
 <details>
-<summary><strong>Services and ports</strong> — click to expand</summary>
+<summary><strong>Services and ports</strong></summary>
 
 ## Services and ports (after a successful run)
 
@@ -534,15 +534,15 @@ sudo SUMMARY_HOST_OVERRIDE=203.0.113.10 hotbox --auto
 | Nginx + Apache | Nginx HTTP/HTTPS | 80, 443 |
 | | Apache | 8080 (moved from 80) |
 | C2 (any mode) | C2 TCP | your chosen port (default 4444) |
-| | Reverse proxy (optional) | proxy port → C2 backend |
+| | Reverse proxy (optional) | proxy port -> C2 backend |
 | | Domain fronting (optional) | 443 (SNI-based) |
-| | Dynamic forward (optional) | DNAT rule → C2 backend |
+| | Dynamic forward (optional) | DNAT rule -> C2 backend |
 | WireGuard | VPN UDP | 51820 (configurable via `WG_PORT`) |
 
 </details>
 
 <details>
-<summary><strong>Concepts</strong> — domain fronting, port knocking, DNAT, LD_PRELOAD hiding (click to expand)</summary>
+<summary><strong>Concepts: domain fronting, port knocking, DNAT, LD_PRELOAD hiding</strong></summary>
 
 ## Concepts
 
@@ -553,7 +553,7 @@ Routes traffic through a CDN front domain while the inner request targets a diff
 A client sends a secret sequence of connection attempts to closed ports; knockd opens the protected port temporarily. Hides services from casual scanners but is not a substitute for strong authentication. For stronger designs, prefer Single Packet Authorization (SPA).
 
 ### DNAT (Destination NAT / port forward)
-Rewrites packet destinations at the firewall (PREROUTING) before local delivery. Simpler than a reverse proxy — no TLS termination or L7 awareness. Hotbox tags rules with comments for idempotency and rollback.
+Rewrites packet destinations at the firewall (PREROUTING) before local delivery. Simpler than a reverse proxy; no TLS termination or L7 awareness. Hotbox tags rules with comments for idempotency and rollback.
 
 ### Port Randomization
 Choosing a non-standard port reduces noise from opportunistic scanners but provides no real security. Always pair with firewalling and strong authentication.
@@ -562,7 +562,7 @@ Choosing a non-standard port reduces noise from opportunistic scanners but provi
 Injects a shared library via LD_PRELOAD that intercepts libc calls to hide processes, ports, or files from userland tools. Fragile, detectable by modern EDR, and can destabilize the system. Requires `--enable-redteam`. Always have out-of-band recovery before enabling.
 
 ### Process Name Obfuscation
-Runs a process under a benign-looking name by spoofing `argv[0]`. Cosmetic only — `/proc`, logs, and monitoring can reveal the real binary. Requires `--enable-redteam`.
+Runs a process under a benign-looking name by spoofing `argv[0]`. Cosmetic only; `/proc`, logs, and monitoring can reveal the real binary. Requires `--enable-redteam`.
 
 ### Decision matrix
 
@@ -570,15 +570,15 @@ Runs a process under a benign-looking name by spoofing `argv[0]`. Cosmetic only 
 |---|---|---|---|---|
 | DNAT | No | None (L3/L4) | High | Low |
 | Reverse proxy (Nginx) | Yes | Yes | High | Medium |
-| Port knocking | — | — | Medium | Low–Medium |
-| Port randomization | — | — | High | Low |
-| LD_PRELOAD hiding | — | — | Low–Medium | Medium–High |
-| Process name obfuscation | — | — | High (cosmetic) | Low |
+| Port knocking | - | - | Medium | Low-Medium |
+| Port randomization | - | - | High | Low |
+| LD_PRELOAD hiding | - | - | Low-Medium | Medium-High |
+| Process name obfuscation | - | - | High (cosmetic) | Low |
 
 </details>
 
 <details>
-<summary><strong>Security Notes</strong> — click to expand</summary>
+<summary><strong>Security Notes</strong></summary>
 
 ## Security Notes
 
@@ -596,7 +596,7 @@ Runs a process under a benign-looking name by spoofing `argv[0]`. Cosmetic only 
 </details>
 
 <details>
-<summary><strong>Rollback</strong> — click to expand</summary>
+<summary><strong>Rollback</strong></summary>
 
 ## Rollback
 
@@ -620,14 +620,14 @@ Rollback does not uninstall packages; manage those separately if needed.
 </details>
 
 <details>
-<summary><strong>CI and compatibility</strong> — click to expand</summary>
+<summary><strong>CI and compatibility</strong></summary>
 
 ## CI and compatibility
 
 The CI pipeline runs on every push and pull request:
 
-1. **Lint** — `bash -n` syntax check + ShellCheck (severity=error, SC2086/SC1091/SC2155 excluded)
-2. **Smoke tests** — run on six containers in parallel:
+1. **Lint**; `bash -n` syntax check + ShellCheck (severity=error, SC2086/SC1091/SC2155 excluded)
+2. **Smoke tests**; run on six containers in parallel:
    - Ubuntu 22.04, Ubuntu 24.04
    - Debian 12
    - Fedora 40
