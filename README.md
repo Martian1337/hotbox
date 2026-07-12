@@ -134,22 +134,22 @@ These exist for authorized red-team engagements and lab testing only.
 
 ## Multi-host hardening
 
-`hotbox-remote.sh` copies `hotbox.sh` to multiple hosts over SSH and runs it remotely. It requires public-key authentication (no password prompts).
+`hotbox remote` copies `hotbox.sh` to multiple hosts over SSH and runs it remotely. Requires public-key authentication (no password prompts).
 
 ```bash
 # Harden two servers with SSH hardening (dry-run preview)
-./hotbox-remote.sh --harden=ssh --dry-run -- web1.example.com db1.example.com
+sudo hotbox remote --harden=ssh --dry-run -- web1.example.com db1.example.com
 
 # Apply aws-baseline to a fleet (parallel)
 HOTBOX_PARALLEL=yes HOTBOX_SSH_USER=ubuntu \
-  ./hotbox-remote.sh --profile=aws-baseline -- 10.0.0.1 10.0.0.2 10.0.0.3
+  sudo hotbox remote --profile=aws-baseline -- 10.0.0.1 10.0.0.2 10.0.0.3
 
 # Use a shared config file
 HOTBOX_CONFIG=/etc/hotbox/prod.conf \
-  ./hotbox-remote.sh --profile=gcp-baseline -- app1 app2
+  sudo hotbox remote --profile=gcp-baseline -- app1 app2
 ```
 
-Environment variables for `hotbox-remote.sh`:
+Environment variables:
 
 | Variable | Default | Description |
 |---|---|---|
@@ -159,17 +159,18 @@ Environment variables for `hotbox-remote.sh`:
 | `HOTBOX_CONFIG` | _(empty)_ | Local config file to upload and source on the remote |
 | `HOTBOX_PARALLEL` | `no` | Run all hosts in parallel |
 | `HOTBOX_TIMEOUT` | `30` | SSH connection timeout (seconds) |
+| `HOTBOX_TRUST_NEW_HOSTS` | `no` | Accept first-connection host keys (MITM risk) |
 
 ## Fleet dashboard
 
-`hotbox-fleet.sh` aggregates `--audit --report=file.json` outputs from many hosts into a single HTML dashboard: totals across the fleet, per-host pass/warn/fail counts, and per-host findings.
+`hotbox fleet` aggregates `--audit --report=file.json` outputs from many hosts into a single HTML dashboard: fleet totals, per-host pass/warn/fail counts, and per-host findings.
 
 ```bash
 # Aggregate reports already collected under a shared path
-hotbox-fleet.sh --input=/var/log/hotbox-audits --output=/srv/www/hotbox.html
+hotbox fleet --input=/var/log/hotbox-audits --output=/srv/www/hotbox.html
 
 # Or fetch fresh audits over SSH first
-hotbox-fleet.sh --fetch --hosts=web1,web2,db1 --user=ops --output=fleet.html
+hotbox fleet --fetch --hosts=web1,web2,db1 --user=ops --output=fleet.html
 ```
 
 The dashboard is a single static HTML file; publish it via nginx, GitHub Pages, an internal wiki, or just email it. Runs cleanly with only `jq` as a dependency (falls back to naive JSON parsing without it, at reduced detail).
