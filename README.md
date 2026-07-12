@@ -105,6 +105,18 @@ Environment overrides (all are also accepted in a `--config` file):
 
 Profiles set defaults; subsequent flags and `--config` values still override.
 
+### Custom profile plugins
+
+Drop shell fragments in `/etc/hotbox/profiles.d/<name>.conf` (root-owned, non-world-writable) to define your own reusable profile bundles. `--profile=<name>` looks there after the built-ins.
+
+```bash
+sudo install -m 0644 -o root -g root examples/profiles.d/pci-webhost.conf \
+    /etc/hotbox/profiles.d/pci-webhost.conf
+sudo hotbox --profile=pci-webhost --dry-run
+```
+
+Plugins are shell files that set the same variables a built-in profile would. Override the search path with `HOTBOX_PROFILE_DIR=/path/to/dir`. Hotbox refuses to source plugins that are not root-owned or that are group/world writable.
+
 ## Red-team features
 
 The following features require `--enable-redteam` (or `HOTBOX_ENABLE_REDTEAM=1`). Without that flag they are silently skipped with a warning, even if requested via prompt or config file.
@@ -147,6 +159,28 @@ Environment variables for `hotbox-remote.sh`:
 | `HOTBOX_CONFIG` | _(empty)_ | Local config file to upload and source on the remote |
 | `HOTBOX_PARALLEL` | `no` | Run all hosts in parallel |
 | `HOTBOX_TIMEOUT` | `30` | SSH connection timeout (seconds) |
+
+## Fleet dashboard
+
+`hotbox-fleet.sh` aggregates `--audit --report=file.json` outputs from many hosts into a single HTML dashboard: totals across the fleet, per-host pass/warn/fail counts, and per-host findings.
+
+```bash
+# Aggregate reports already collected under a shared path
+hotbox-fleet.sh --input=/var/log/hotbox-audits --output=/srv/www/hotbox.html
+
+# Or fetch fresh audits over SSH first
+hotbox-fleet.sh --fetch --hosts=web1,web2,db1 --user=ops --output=fleet.html
+```
+
+The dashboard is a single static HTML file — publish it via nginx, GitHub Pages, an internal wiki, or just email it. Runs cleanly with only `jq` as a dependency (falls back to naive JSON parsing without it, at reduced detail).
+
+## Immutable OS support
+
+Hotbox auto-detects rpm-ostree systems (Fedora Silverblue/Kinoite/CoreOS) and bootc-managed hosts. On rpm-ostree, packages are layered via `rpm-ostree install --idempotent` and a reboot is required to activate them (hotbox tells you). On bootc systems, package installs are refused because they belong in the base image, but every non-package hardening step (sysctl, sshd config drop-ins, firewall rules, etc.) still runs normally.
+
+## SBOM & drift detection
+
+Set `ENABLE_SBOM=yes` (or use `--profile=pci-webhost` / any profile that opts in) to snapshot the installed package set to `/var/lib/hotbox/sbom/` on every run. The first snapshot becomes the baseline; `--audit` on later runs reports how many packages have been added or removed since the baseline. Uses [syft](https://github.com/anchore/syft) when installed (produces CycloneDX JSON), or falls back to a native package-manager listing wrapped in a small JSON envelope.
 
 ## GitHub Action
 

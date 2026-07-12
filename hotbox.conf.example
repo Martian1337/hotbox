@@ -79,6 +79,15 @@ ENABLE_PACKAGE_INTEGRITY="no"    # Enforce GPG signing: AllowUnauthenticated=fal
 ENABLE_USB_CONTROL="no"          # Install and configure usbguard
 # USB_POLICY="allow-hid-block-storage"  # allow-hid-block-storage | allow-all | block-all
 
+# -------- SBOM (Software Bill of Materials) --------
+ENABLE_SBOM="no"                 # Snapshot installed packages; establish baseline for drift detection
+# SBOM_DIR="/var/lib/hotbox/sbom"
+
+# -------- Custom profile plugins --------
+# Drop shell fragments in this directory; --profile=NAME looks up NAME.conf
+# after checking built-ins. Plugins must be root-owned and non-world-writable.
+# HOTBOX_PROFILE_DIR="/etc/hotbox/profiles.d"
+
 # -------- OpSec (PatchMe / PurgeMe) --------
 ENABLE_PATCHME="no"
 PATCHME_SCHEDULE="0 3 * * 0"   # cron: Sundays 3 AM

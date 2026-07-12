@@ -106,6 +106,11 @@ SSH_CA_DIR=${SSH_CA_DIR:-"/etc/ssh/ca"}                         # Path to SSH CA
 ENABLE_PACKAGE_INTEGRITY=${ENABLE_PACKAGE_INTEGRITY:-"no"}      # Enforce package signing (apt/dnf/pacman)
 ENABLE_USB_CONTROL=${ENABLE_USB_CONTROL:-"no"}                  # USBGuard peripheral control
 USB_POLICY=${USB_POLICY:-"allow-hid-block-storage"}             # allow-hid-block-storage | allow-all | block-all
+ENABLE_SBOM=${ENABLE_SBOM:-"no"}                                # Generate SBOM + baseline drift detection
+SBOM_DIR=${SBOM_DIR:-"/var/lib/hotbox/sbom"}                    # Where SBOM snapshots + baseline live
+
+# Custom profile plugin dir. --profile=NAME looks here after built-ins.
+HOTBOX_PROFILE_DIR=${HOTBOX_PROFILE_DIR:-"/etc/hotbox/profiles.d"}
 
 # Audit mode: check current hardening state, no changes
 AUDIT_MODE=${AUDIT_MODE:-0}
@@ -270,6 +275,27 @@ detect_pkg_manager() {
   fi
 }
 
+# Detect immutable-OS platforms (Fedora Silverblue/Kinoite/CoreOS via
+# rpm-ostree; bootc-managed hosts). On these, /usr is read-only and
+# package installs must be *layered* (rpm-ostree) or baked into the
+# base image (bootc). IMMUTABLE_OS is used by install_packages and
+# by the summary to warn the operator that a reboot is required.
+IMMUTABLE_OS=""
+detect_immutable_os() {
+  IMMUTABLE_OS=""
+  if [ -e /run/ostree-booted ] && command -v rpm-ostree >/dev/null 2>&1; then
+    if rpm-ostree status >/dev/null 2>&1; then
+      IMMUTABLE_OS="ostree"
+      return 0
+    fi
+  fi
+  if command -v bootc >/dev/null 2>&1 && bootc status >/dev/null 2>&1; then
+    IMMUTABLE_OS="bootc"
+    return 0
+  fi
+  return 1
+}
+
 # --- Help menu ---
 print_help() {
   cat <<EOF
@@ -344,6 +370,28 @@ EOF
 
 install_packages() {
   local packages=("$@")
+  # Immutable-OS path: layer via rpm-ostree, or skip on bootc.
+  case "${IMMUTABLE_OS:-}" in
+    ostree)
+      if [ "$DRY_RUN" -eq 1 ]; then
+        echo "[DRY-RUN] Would rpm-ostree install --idempotent ${packages[*]}"
+        return 0
+      fi
+      log "Immutable OS (rpm-ostree): layering ${packages[*]}"
+      if rpm-ostree install --idempotent --allow-inactive "${packages[@]}" >/dev/null 2>&1; then
+        HOTBOX_OSTREE_REBOOT_PENDING=1
+        log "[INFO] Layered packages will be active after next reboot."
+        return 0
+      else
+        log "[WARN] rpm-ostree install failed for: ${packages[*]}"
+        return 1
+      fi
+      ;;
+    bootc)
+      log "[WARN] bootc-managed OS: cannot install ${packages[*]} at runtime; bake them into the base image."
+      return 0
+      ;;
+  esac
   case "$PKG_MGR" in
     apt)
       # Temporarily block service auto-start during apt installs to avoid noisy systemctl errors under sudo/minimal envs
@@ -3492,9 +3540,56 @@ apply_profile() {
       log "Applied profile: docker-host (kernel, SSH, fail2ban, auditd, /tmp, accounts, sudo, auto-updates; Docker-safe)"
       ;;
     *)
-      error "Unknown profile: $name (available: secure-baseline, web-baseline, c2-baseline, aws-baseline, gcp-baseline, docker-host)"
+      # Not a built-in — try a user-supplied plugin.
+      # Plugins live at $HOTBOX_PROFILE_DIR/<name>.conf (default /etc/hotbox/profiles.d)
+      # and are shell fragments that set the same variables a built-in profile
+      # would. They are sourced with the same root-owned + non-world-writable
+      # guard as --config, so a writable plugin is a root backdoor and is
+      # refused.
+      if _load_profile_plugin "$name"; then
+        return 0
+      fi
+      error "Unknown profile: $name (built-ins: secure-baseline, web-baseline, c2-baseline, aws-baseline, gcp-baseline, docker-host; user plugins: ${HOTBOX_PROFILE_DIR}/*.conf)"
       ;;
   esac
+}
+
+_load_profile_plugin() {
+  local name="$1"
+  # Refuse path traversal / newline in name.
+  if [[ ! "$name" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+    return 1
+  fi
+  local candidates=(
+    "${HOTBOX_PROFILE_DIR}/${name}.conf"
+    "${HOTBOX_PROFILE_DIR}/${name}.sh"
+  )
+  local path=""
+  for c in "${candidates[@]}"; do
+    [ -f "$c" ] && { path="$c"; break; }
+  done
+  [ -z "$path" ] && return 1
+  # Same guard as load_config_file
+  local _owner _perms
+  _owner=$(stat -c '%u' "$path" 2>/dev/null || echo "unknown")
+  _perms=$(stat -c '%a' "$path" 2>/dev/null || echo "000")
+  if [ "$_owner" != "0" ]; then
+    error "Profile plugin $path must be owned by root (uid 0), found uid=$_owner"
+  fi
+  case "$_perms" in
+    [46][04][04]|[46][04]0|[46]00|700|750) : ;;
+    *) error "Profile plugin $path must not be group/world writable (found $_perms)" ;;
+  esac
+  # shellcheck disable=SC1090
+  . "$path"
+  # Plugin should set SKIP_PROMPTS + friends itself, but we default them to 1
+  # so a plugin that forgets doesn't stall an automated run.
+  SKIP_PROMPTS=${SKIP_PROMPTS:-1}
+  SKIP_WEB_PROMPTS=${SKIP_WEB_PROMPTS:-1}
+  SKIP_C2_PROMPTS=${SKIP_C2_PROMPTS:-1}
+  SKIP_OPSEC_PROMPTS=${SKIP_OPSEC_PROMPTS:-1}
+  log "Applied profile plugin: $name (from $path)"
+  return 0
 }
 
 # Returns 0 if the named C2 feature is permitted to run. "Advanced" features
@@ -4272,6 +4367,91 @@ APT_EOF
       log "[WARN] Package integrity hardening not supported for PKG_MGR=$PKG_MGR."
       ;;
   esac
+}
+
+# ---- SBOM (Software Bill of Materials) ----
+# Emits a JSON snapshot of every installed package + kernel + host id.
+# Establishes a baseline on first run; `run_audit` compares later snapshots
+# against the baseline and reports drift. Prefers `syft` when installed
+# (proper CycloneDX output); otherwise falls back to a native package-manager
+# listing wrapped in a small JSON envelope.
+_sbom_native_snapshot() {
+  local out="$1"
+  local ts host kernel pkg_list_tmp
+  ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+  host=$(hostname 2>/dev/null || echo unknown)
+  kernel=$(uname -r 2>/dev/null || echo unknown)
+  pkg_list_tmp=$(mktemp) || return 1
+  case "$PKG_MGR" in
+    apt)
+      dpkg-query -W -f='${Package}\t${Version}\t${Architecture}\n' 2>/dev/null > "$pkg_list_tmp" ;;
+    dnf|yum)
+      rpm -qa --queryformat '%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n' 2>/dev/null > "$pkg_list_tmp" ;;
+    pacman)
+      pacman -Q 2>/dev/null | awk '{print $1"\t"$2"\tany"}' > "$pkg_list_tmp" ;;
+    zypper)
+      rpm -qa --queryformat '%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n' 2>/dev/null > "$pkg_list_tmp" ;;
+    *)
+      : > "$pkg_list_tmp" ;;
+  esac
+  ( umask 0022
+    {
+      printf '{\n'
+      printf '  "bomFormat": "hotbox-native",\n'
+      printf '  "specVersion": "1",\n'
+      printf '  "generated": "%s",\n' "$ts"
+      printf '  "host": "%s",\n' "$(_json_escape "$host")"
+      printf '  "kernel": "%s",\n' "$(_json_escape "$kernel")"
+      printf '  "packageManager": "%s",\n' "$(_json_escape "$PKG_MGR")"
+      printf '  "immutableOs": "%s",\n' "${IMMUTABLE_OS:-}"
+      printf '  "packages": [\n'
+      local first=1 name ver arch
+      while IFS=$'\t' read -r name ver arch; do
+        [ -z "$name" ] && continue
+        [ "$first" -eq 0 ] && printf ',\n'
+        printf '    {"name":"%s","version":"%s","arch":"%s"}' \
+          "$(_json_escape "$name")" "$(_json_escape "$ver")" "$(_json_escape "$arch")"
+        first=0
+      done < "$pkg_list_tmp"
+      printf '\n  ]\n}\n'
+    } > "$out"
+  )
+  rm -f "$pkg_list_tmp"
+}
+
+setup_sbom() {
+  [ "${ENABLE_SBOM:-no}" = "no" ] && return 0
+  log "Generating SBOM snapshot..."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN] Would generate SBOM at ${SBOM_DIR}"
+    return 0
+  fi
+  mkdir -p "$SBOM_DIR"
+  chmod 0755 "$SBOM_DIR"
+  local ts host sbom_file
+  ts=$(date -u +"%Y%m%dT%H%M%SZ")
+  host=$(hostname -s 2>/dev/null || echo unknown)
+  sbom_file="${SBOM_DIR}/sbom-${host}-${ts}.json"
+  # Prefer syft (CycloneDX). Falls back to native if syft returns non-zero.
+  if command -v syft >/dev/null 2>&1; then
+    if ( umask 0022; syft dir:/ -o cyclonedx-json > "$sbom_file" 2>/dev/null ); then
+      log "SBOM generated via syft: $sbom_file"
+    else
+      log "[WARN] syft failed; using native package listing."
+      _sbom_native_snapshot "$sbom_file"
+    fi
+  else
+    _sbom_native_snapshot "$sbom_file"
+  fi
+  chmod 0644 "$sbom_file" 2>/dev/null || true
+  # Establish baseline on first run.
+  local baseline="${SBOM_DIR}/baseline.json"
+  if [ ! -f "$baseline" ]; then
+    cp -a "$sbom_file" "$baseline"
+    log "Established SBOM baseline at $baseline"
+  fi
+  ln -sfn "$(basename "$sbom_file")" "${SBOM_DIR}/latest.json"
+  log "SBOM snapshot stored at $sbom_file"
 }
 
 setup_usb_control() {
@@ -5174,6 +5354,38 @@ run_audit() {
   fi
 
   echo ""
+  echo "[ SBOM integrity ]"
+  if [ -f "${SBOM_DIR}/baseline.json" ] && [ -f "${SBOM_DIR}/latest.json" ]; then
+    if command -v jq >/dev/null 2>&1; then
+      local _base_pkgs _cur_pkgs _added _removed
+      _base_pkgs=$(jq -r '.packages[]?.name // .components[]?.name' "${SBOM_DIR}/baseline.json" 2>/dev/null | sort -u)
+      _cur_pkgs=$(jq -r '.packages[]?.name // .components[]?.name' "${SBOM_DIR}/latest.json" 2>/dev/null | sort -u)
+      _added=$(comm -13 <(echo "$_base_pkgs") <(echo "$_cur_pkgs") | grep -c . || true)
+      _removed=$(comm -23 <(echo "$_base_pkgs") <(echo "$_cur_pkgs") | grep -c . || true)
+      if [ "${_added:-0}" -eq 0 ] && [ "${_removed:-0}" -eq 0 ]; then
+        _apass sbom "SBOM matches baseline (no package drift)"
+      else
+        _awarn sbom "SBOM drift: ${_added} added, ${_removed} removed since baseline"
+      fi
+    else
+      _awarn sbom "jq not installed; cannot diff SBOM against baseline"
+    fi
+  elif [ "${ENABLE_SBOM:-no}" = "yes" ]; then
+    _awarn sbom "SBOM enabled but no baseline at ${SBOM_DIR}/baseline.json (run once to establish)"
+  else
+    _awarn sbom "SBOM tracking disabled (set ENABLE_SBOM=yes to record package baseline)"
+  fi
+
+  echo ""
+  echo "[ Immutable OS ]"
+  detect_immutable_os
+  if [ -n "$IMMUTABLE_OS" ]; then
+    _apass immutable "Immutable OS detected: $IMMUTABLE_OS (package installs are layered / image-baked)"
+  else
+    _apass immutable "Mutable OS (standard package management)"
+  fi
+
+  echo ""
   echo "=== Summary: PASS=$pass  WARN=$warn  FAIL=$fail ==="
   echo ""
 
@@ -5495,6 +5707,10 @@ main() {
   detect_distro
   detect_pkg_manager
   detect_service_name
+  detect_immutable_os
+  if [ -n "$IMMUTABLE_OS" ]; then
+    log "[INFO] Immutable OS detected: $IMMUTABLE_OS. Packages will be layered/skipped, not installed directly."
+  fi
   # Skip network check for opsec-only and harden-only runs to avoid unnecessary requirement
   if [ "$OPSEC_ONLY" -eq 0 ] && [ "$HARDEN_ONLY" -eq 0 ]; then
     check_network
@@ -5903,8 +6119,15 @@ main() {
     setup_usb_control
     setup_suricata
     setup_modsecurity
+    # SBOM must run LAST so the snapshot reflects every package hotbox layered.
+    setup_sbom
   else
     log "Skipping global configuration steps (-sg)."
+  fi
+
+  # Warn about immutable-OS reboot requirement before the summary
+  if [ -n "$IMMUTABLE_OS" ] && [ "${HOTBOX_OSTREE_REBOOT_PENDING:-0}" -eq 1 ]; then
+    log "[IMPORTANT] Immutable OS layered new packages via rpm-ostree; reboot to activate."
   fi
 
   # WireGuard and SSH 2FA run regardless of -sg (they're self-contained network/auth changes)
