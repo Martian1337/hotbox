@@ -303,6 +303,13 @@ Hotbox - Linux Server Hardening Script
 
 Usage:
   sudo ./hotbox.sh [flags]
+  sudo ./hotbox.sh <subcommand> [args]
+
+Subcommands:
+  remote [flags] -- host1 [host2 ...]  Apply hardening to many hosts over SSH
+                                       (see 'hotbox remote --help')
+  fleet  [options]                     Aggregate --audit reports into an HTML
+                                       dashboard (see 'hotbox fleet --help')
 
 Modes:
   --auto, -a                Non-interactive: mode=both, install nginx+apache, defaults
@@ -360,6 +367,8 @@ Examples:
   sudo ./hotbox.sh --auto --log-format=json
   sudo ./hotbox.sh --audit
   sudo ./hotbox.sh --audit --report=/tmp/hotbox-report.json
+  sudo ./hotbox.sh remote --harden=ssh --dry-run -- 10.0.0.1 10.0.0.2
+  hotbox fleet --input=/var/log/hotbox-audits --output=/srv/www/hotbox.html
   SUMMARY_HOST_OVERRIDE=203.0.113.10 sudo ./hotbox.sh --auto
 
 When running with --dry-run or --preflight-only, log messages are tagged
@@ -5531,6 +5540,338 @@ _dispatch_report() {
   esac
 }
 
+# --- Subcommand: remote ---
+# Apply hardening to many hosts over SSH. Requires public-key auth and sudo
+# on each target. Usage: hotbox remote [hotbox-flags] -- host1 [host2 ...]
+_remote_usage() {
+  cat <<EOF
+Usage: hotbox remote [hotbox-flags] -- host1 [host2 ...]
+
+Flags before '--' are passed verbatim to hotbox on each remote host.
+Hosts follow '--'.
+
+Environment:
+  HOTBOX_SSH_USER         Remote user  (default: current user)
+  HOTBOX_SSH_KEY          SSH key path (default: ssh-agent)
+  HOTBOX_SSH_PORT         SSH port     (default: 22)
+  HOTBOX_CONFIG           Local config file to upload
+  HOTBOX_PARALLEL         Run in parallel (yes/no, default: no)
+  HOTBOX_TIMEOUT          Connect timeout seconds (default: 30)
+  HOTBOX_TRUST_NEW_HOSTS  Accept first-connection host keys (default: no)
+
+Examples:
+  hotbox remote --harden=ssh --dry-run -- 10.0.0.1 10.0.0.2
+  hotbox remote --profile=aws-baseline -- web1 db1
+  HOTBOX_SSH_USER=ubuntu hotbox remote --auto -- 192.168.1.10
+EOF
+}
+
+_remote_run_host() {
+  local host="$1"
+  local log_prefix="[${host}]"
+  echo "${log_prefix} Connecting..."
+  local remote_dir
+  remote_dir=$(ssh "${_REMOTE_SSH_OPTS[@]}" "${_REMOTE_SSH_USER}@${host}" \
+    'sudo -n mktemp -d /var/tmp/hotbox-XXXXXX 2>/dev/null || mktemp -d /tmp/hotbox-XXXXXX')
+  if [ -z "$remote_dir" ]; then
+    echo "${log_prefix} FAILED: could not create remote temp dir" >&2
+    return 1
+  fi
+  ssh "${_REMOTE_SSH_OPTS[@]}" "${_REMOTE_SSH_USER}@${host}" \
+    "sudo -n chmod 0700 '${remote_dir}' 2>/dev/null || chmod 0700 '${remote_dir}'" || true
+  scp -q -P "$_REMOTE_SSH_PORT" \
+    ${_REMOTE_SSH_KEY:+-i "$_REMOTE_SSH_KEY"} \
+    "$_REMOTE_SCRIPT_PATH" "${_REMOTE_SSH_USER}@${host}:${remote_dir}/hotbox.sh"
+  ssh "${_REMOTE_SSH_OPTS[@]}" "${_REMOTE_SSH_USER}@${host}" \
+    "sudo -n chown root:root '${remote_dir}/hotbox.sh' 2>/dev/null && sudo -n chmod 0700 '${remote_dir}/hotbox.sh' 2>/dev/null" || true
+  local config_flag=""
+  if [ -n "${_REMOTE_CONFIG:-}" ] && [ -f "$_REMOTE_CONFIG" ]; then
+    scp -q -P "$_REMOTE_SSH_PORT" \
+      ${_REMOTE_SSH_KEY:+-i "$_REMOTE_SSH_KEY"} \
+      "$_REMOTE_CONFIG" "${_REMOTE_SSH_USER}@${host}:${remote_dir}/hotbox.conf"
+    ssh "${_REMOTE_SSH_OPTS[@]}" "${_REMOTE_SSH_USER}@${host}" \
+      "sudo -n chown root:root '${remote_dir}/hotbox.conf' 2>/dev/null && sudo -n chmod 0600 '${remote_dir}/hotbox.conf' 2>/dev/null" || true
+    config_flag="--config=${remote_dir}/hotbox.conf"
+  fi
+  echo "${log_prefix} Running hotbox ${_REMOTE_FLAGS[*]:-} ${config_flag:-}..."
+  local serialized_flags=""
+  if [ "${#_REMOTE_FLAGS[@]}" -gt 0 ]; then
+    serialized_flags=$(printf '%q ' "${_REMOTE_FLAGS[@]}")
+  fi
+  ssh "${_REMOTE_SSH_OPTS[@]}" "${_REMOTE_SSH_USER}@${host}" \
+    "sudo bash '${remote_dir}/hotbox.sh' ${config_flag} ${serialized_flags} 2>&1" | \
+    sed "s/^/${log_prefix} /"
+  local exit_code="${PIPESTATUS[0]}"
+  ssh "${_REMOTE_SSH_OPTS[@]}" "${_REMOTE_SSH_USER}@${host}" \
+    "sudo -n rm -rf '${remote_dir}' 2>/dev/null || rm -rf '${remote_dir}'" 2>/dev/null || true
+  if [ "$exit_code" -eq 0 ]; then
+    echo "${log_prefix} Done."
+  else
+    echo "${log_prefix} FAILED (exit code $exit_code)" >&2
+    return "$exit_code"
+  fi
+}
+
+run_remote_subcommand() {
+  if [ "$#" -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+    _remote_usage; return 0
+  fi
+  _REMOTE_SSH_USER="${HOTBOX_SSH_USER:-$(id -un)}"
+  _REMOTE_SSH_PORT="${HOTBOX_SSH_PORT:-22}"
+  _REMOTE_SSH_KEY="${HOTBOX_SSH_KEY:-}"
+  _REMOTE_CONFIG="${HOTBOX_CONFIG:-}"
+  local timeout="${HOTBOX_TIMEOUT:-30}"
+  local parallel="${HOTBOX_PARALLEL:-no}"
+  # Locate the script we should ship. Use $0 resolved (may be /usr/local/sbin/hotbox).
+  _REMOTE_SCRIPT_PATH=$(readlink -f "$0" 2>/dev/null || echo "$0")
+  if [ ! -f "$_REMOTE_SCRIPT_PATH" ]; then
+    echo "[ERROR] cannot locate this hotbox script for upload" >&2; return 1
+  fi
+  # Split at '--' into flags and hosts
+  _REMOTE_FLAGS=()
+  local hosts=() sep=0 a
+  for a in "$@"; do
+    if [ "$a" = "--" ]; then sep=1; continue; fi
+    if [ "$sep" -eq 0 ]; then _REMOTE_FLAGS+=("$a")
+    else hosts+=("$a"); fi
+  done
+  if [ "${#hosts[@]}" -eq 0 ]; then
+    echo "[ERROR] no hosts specified. Use: hotbox remote [flags] -- host1 [host2 ...]" >&2
+    return 1
+  fi
+  # SSH options
+  local strict="${HOTBOX_TRUST_NEW_HOSTS:-no}" strict_opt="yes"
+  if [ "$strict" = "yes" ]; then
+    echo "[WARN] HOTBOX_TRUST_NEW_HOSTS=yes; host keys accepted on first connection (MITM risk)" >&2
+    strict_opt="accept-new"
+  fi
+  _REMOTE_SSH_OPTS=(
+    -o "StrictHostKeyChecking=${strict_opt}"
+    -o "BatchMode=yes"
+    -o "ConnectTimeout=${timeout}"
+    -o "PasswordAuthentication=no"
+    -p "$_REMOTE_SSH_PORT"
+  )
+  [ -n "$_REMOTE_SSH_KEY" ] && _REMOTE_SSH_OPTS+=(-i "$_REMOTE_SSH_KEY")
+
+  local failed=()
+  if [ "$parallel" = "yes" ]; then
+    local pids=() h
+    for h in "${hosts[@]}"; do _remote_run_host "$h" & pids+=($!); done
+    local i
+    for i in "${!pids[@]}"; do
+      wait "${pids[$i]}" || failed+=("${hosts[$i]}")
+    done
+  else
+    local h
+    for h in "${hosts[@]}"; do
+      _remote_run_host "$h" || failed+=("$h")
+    done
+  fi
+  echo ""
+  echo "=== hotbox remote summary ==="
+  echo "  Hosts attempted : ${#hosts[@]}"
+  echo "  Failed          : ${#failed[@]}"
+  if [ "${#failed[@]}" -gt 0 ]; then
+    echo "  Failed hosts    : ${failed[*]}"
+    return 1
+  fi
+  echo "All hosts hardened successfully."
+}
+
+# --- Subcommand: fleet ---
+# Aggregate --audit JSON reports from many hosts into an HTML dashboard.
+# Usage: hotbox fleet --input=DIR [--output=FILE]
+#        hotbox fleet --fetch --hosts=h1,h2,h3 [--output=FILE]
+_fleet_usage() {
+  cat <<'EOF'
+Usage: hotbox fleet [options]
+
+Local mode:
+  --input=DIR         Directory of JSON audit reports (recursively globbed)
+  --output=FILE       Output HTML dashboard (default: fleet-dashboard.html)
+
+Fetch mode:
+  --fetch             SSH to each host, run `hotbox --audit`, pull the JSON
+  --hosts=LIST        Comma-separated list of hosts (required with --fetch)
+  --user=NAME         SSH username (default: current user)
+  --port=N            SSH port (default: 22)
+  --key=PATH          SSH private key (default: ssh-agent / ~/.ssh/id_*)
+
+Examples:
+  hotbox fleet --input=/var/log/hotbox-audits --output=/srv/www/hotbox.html
+  hotbox fleet --fetch --hosts=web1,web2,db1 --user=ops --output=fleet.html
+EOF
+}
+
+_fleet_extract_host() {
+  local f="$1" hint
+  hint=$(basename "$f" .json)
+  hint=${hint#hotbox-audit-}
+  hint=${hint#hotbox-}
+  hint=${hint%_[0-9]*}
+  hint=${hint%-[0-9]*}
+  if command -v jq >/dev/null 2>&1; then
+    local h
+    h=$(jq -r '.host // empty' "$f" 2>/dev/null)
+    [ -n "$h" ] && hint="$h"
+  fi
+  printf '%s' "$hint"
+}
+
+_fleet_extract_counts() {
+  local f="$1"
+  if command -v jq >/dev/null 2>&1; then
+    jq -r '"\(.summary.pass // 0) \(.summary.warn // 0) \(.summary.fail // 0)"' "$f" 2>/dev/null || echo "0 0 0"
+  else
+    local p w fa
+    p=$(grep -oE '"pass"[[:space:]]*:[[:space:]]*[0-9]+' "$f" | head -1 | grep -oE '[0-9]+' | tail -1 || echo 0)
+    w=$(grep -oE '"warn"[[:space:]]*:[[:space:]]*[0-9]+' "$f" | head -1 | grep -oE '[0-9]+' | tail -1 || echo 0)
+    fa=$(grep -oE '"fail"[[:space:]]*:[[:space:]]*[0-9]+' "$f" | head -1 | grep -oE '[0-9]+' | tail -1 || echo 0)
+    echo "$p $w $fa"
+  fi
+}
+
+_fleet_extract_findings() {
+  local f="$1"
+  command -v jq >/dev/null 2>&1 || return 0
+  jq -c '.findings[]? | select(.result != "PASS")' "$f" 2>/dev/null || true
+}
+
+run_fleet_subcommand() {
+  if [ "$#" -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+    _fleet_usage; return 0
+  fi
+  local input_dir="" output_file="fleet-dashboard.html"
+  local do_fetch=0 hosts="" ssh_user="${USER:-root}" ssh_port=22 ssh_key=""
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --input=*)  input_dir="${arg#*=}" ;;
+      --output=*) output_file="${arg#*=}" ;;
+      --fetch)    do_fetch=1 ;;
+      --hosts=*)  hosts="${arg#*=}" ;;
+      --user=*)   ssh_user="${arg#*=}" ;;
+      --port=*)   ssh_port="${arg#*=}" ;;
+      --key=*)    ssh_key="${arg#*=}" ;;
+      *) echo "[ERROR] unknown argument: $arg" >&2; return 1 ;;
+    esac
+  done
+  # Fetch mode
+  if [ "$do_fetch" -eq 1 ]; then
+    [ -z "$hosts" ] && { echo "[ERROR] --fetch requires --hosts=host1,host2,..." >&2; return 1; }
+    input_dir=$(mktemp -d /tmp/hotbox-fleet-XXXXXX)
+    # shellcheck disable=SC2064
+    trap "rm -rf '$input_dir'" RETURN
+    local ssh_opts=(
+      -o "StrictHostKeyChecking=yes" -o "BatchMode=yes"
+      -o "ConnectTimeout=30" -o "PasswordAuthentication=no" -p "$ssh_port"
+    )
+    [ -n "$ssh_key" ] && ssh_opts+=(-i "$ssh_key")
+    local host_list=() host
+    IFS=',' read -ra host_list <<< "$hosts"
+    for host in "${host_list[@]}"; do
+      [ -z "$host" ] && continue
+      echo "[INFO] $host: running audit..."
+      local remote_tmp="/tmp/hotbox-audit-$$.json"
+      if ! ssh "${ssh_opts[@]}" "${ssh_user}@${host}" \
+           "sudo hotbox --audit --report=$remote_tmp" >/dev/null 2>&1; then
+        echo "[WARN] $host: audit failed; skipping" >&2; continue
+      fi
+      if ! scp -q -P "$ssh_port" ${ssh_key:+-i "$ssh_key"} \
+           "${ssh_user}@${host}:${remote_tmp}" "$input_dir/${host}.json" 2>/dev/null; then
+        echo "[WARN] $host: could not fetch report" >&2
+      fi
+      ssh "${ssh_opts[@]}" "${ssh_user}@${host}" "sudo rm -f $remote_tmp" 2>/dev/null || true
+    done
+  fi
+  [ -z "$input_dir" ] && { echo "[ERROR] --input=DIR is required (or use --fetch)" >&2; return 1; }
+  [ ! -d "$input_dir" ] && { echo "[ERROR] input dir not found: $input_dir" >&2; return 1; }
+  # Guard output path
+  if [ -L "$output_file" ]; then rm -f "$output_file"; fi
+  ( umask 0022; : > "$output_file" ) || { echo "[ERROR] cannot create $output_file" >&2; return 1; }
+
+  local total_hosts=0 total_pass=0 total_warn=0 total_fail=0
+  local ts
+  ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+  {
+    cat <<HTML_HEADER
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Hotbox Fleet Dashboard</title>
+<style>
+:root { color-scheme: light dark; }
+body { font-family: -apple-system, Segoe UI, sans-serif; margin: 2em; background: #f8f9fa; color: #212529; }
+@media (prefers-color-scheme: dark) { body { background: #1a1a1a; color: #e0e0e0; } }
+h1 { margin: 0 0 0.2em 0; }
+.meta { color: #888; margin-bottom: 1.5em; font-size: 0.9em; }
+table { border-collapse: collapse; width: 100%; background: white; }
+@media (prefers-color-scheme: dark) { table { background: #2a2a2a; } }
+th, td { padding: 0.5em 0.75em; text-align: left; border-bottom: 1px solid #ddd; }
+@media (prefers-color-scheme: dark) { th, td { border-bottom: 1px solid #444; } }
+th { background: #eef; }
+@media (prefers-color-scheme: dark) { th { background: #333; } }
+.host { font-weight: 600; }
+.pass { color: #2a7f2a; }
+.warn { color: #b08000; }
+.fail { color: #b02020; font-weight: 700; }
+.tile { display: inline-block; padding: 0.6em 1em; margin: 0 0.5em 1em 0; background: white; border-radius: 6px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
+@media (prefers-color-scheme: dark) { .tile { background: #2a2a2a; } }
+.tile b { font-size: 1.3em; }
+details summary { cursor: pointer; padding: 0.3em 0; }
+</style>
+</head>
+<body>
+<h1>Hotbox Fleet Dashboard</h1>
+<div class="meta">Generated $ts, source: $(echo "$input_dir" | sed 's/</\&lt;/g;s/>/\&gt;/g')</div>
+HTML_HEADER
+    local rows="" report host p w fa row_class finding cat_msg
+    while IFS= read -r -d '' report; do
+      total_hosts=$((total_hosts+1))
+      host=$(_fleet_extract_host "$report")
+      read -r p w fa <<< "$(_fleet_extract_counts "$report")"
+      total_pass=$((total_pass + p))
+      total_warn=$((total_warn + w))
+      total_fail=$((total_fail + fa))
+      row_class="pass"
+      [ "$fa" -gt 0 ] && row_class="fail"
+      [ "$fa" -eq 0 ] && [ "$w" -gt 0 ] && row_class="warn"
+      rows+="<tr><td class=\"host\">${host}</td><td class=\"pass\">${p}</td><td class=\"warn\">${w}</td><td class=\"fail\">${fa}</td><td>"
+      if [ "$fa" -gt 0 ] || [ "$w" -gt 0 ]; then
+        rows+="<details><summary>view</summary><ul>"
+        while IFS= read -r finding; do
+          [ -z "$finding" ] && continue
+          cat_msg=$(printf '%s' "$finding" | sed 's/[<>&]//g')
+          rows+="<li>${cat_msg}</li>"
+        done < <(_fleet_extract_findings "$report")
+        rows+="</ul></details>"
+      fi
+      rows+="</td></tr>"
+    done < <(find "$input_dir" -type f -name '*.json' -print0 2>/dev/null)
+    cat <<HTML_TILES
+<div class="tile"><b>${total_hosts}</b><br>hosts</div>
+<div class="tile pass"><b>${total_pass}</b><br>PASS</div>
+<div class="tile warn"><b>${total_warn}</b><br>WARN</div>
+<div class="tile fail"><b>${total_fail}</b><br>FAIL</div>
+
+<table>
+<thead>
+<tr><th>Host</th><th>Pass</th><th>Warn</th><th>Fail</th><th>Findings</th></tr>
+</thead>
+<tbody>
+${rows}
+</tbody>
+</table>
+</body>
+</html>
+HTML_TILES
+  } > "$output_file"
+  echo "[INFO] $total_hosts host(s) aggregated -> $output_file"
+  echo "[INFO] Fleet totals: PASS=$total_pass WARN=$total_warn FAIL=$total_fail"
+}
+
 generate_completion() {
   cat <<'COMPLETION_EOF'
 # Hotbox bash/zsh completion
@@ -5539,9 +5880,13 @@ _hotbox_complete() {
   local cur prev
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
+  local subs="fleet remote audit"
   local flags="--auto --dry-run --preflight-only --audit --harden --harden=ssh --harden=web --harden=both --profile= --config= --log-format= --report= --enable-redteam --generate-completion --help -a -ac -aw -nginx -apache -both -opsec -sg -h"
   local profiles="secure-baseline web-baseline c2-baseline aws-baseline gcp-baseline docker-host"
   local log_formats="text json"
+  if [ "$COMP_CWORD" -eq 1 ]; then
+    COMPREPLY=($(compgen -W "$subs $flags" -- "$cur")); return 0
+  fi
   case "$prev" in
     --profile=*|--profile)
       COMPREPLY=($(compgen -W "$profiles" -- "$cur")); return 0 ;;
@@ -5567,6 +5912,15 @@ COMPLETION_EOF
 }
 
 main() {
+  # Subcommand dispatch. When the first positional arg is one of the known
+  # subcommand names, shift it off and dispatch. Everything else falls through
+  # to the standard hardening flow. Kept above _validate_runtime_paths so
+  # subcommands can define their own LOGFILE policy if needed.
+  case "${1:-}" in
+    fleet)  shift; run_fleet_subcommand "$@"; exit $? ;;
+    remote) shift; run_remote_subcommand "$@"; exit $? ;;
+  esac
+
   # Reject shell-metacharacter injection in LOGFILE/BACKUP_DIR/ROLLBACK_SCRIPT
   # BEFORE the first log write and before those values are interpolated into
   # generated scripts.
