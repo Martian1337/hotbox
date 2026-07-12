@@ -1,9 +1,8 @@
 # Hotbox: Linux Server Hardening Script
 
-[![CI](https://github.com/Martian1337/hotbox/actions/workflows/ci.yml/badge.svg)](https://github.com/Martian1337/hotbox/actions/workflows/ci.yml)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-**Hotbox** is a single-file Bash hardening script for Linux servers. It configures firewalls, SSH hardening, fail2ban, auditd, kernel sysctl hardening, AppArmor/SELinux, account policies, sudo hardening, WireGuard VPN, SSH two-factor auth, Suricata IDS, ModSecurity WAF, file integrity monitoring, rootkit scanning, automatic security updates, and; optionally; a C2 infrastructure layer for authorized red-team engagements. Everything is controlled through flags, environment variables, or a config file; no build step required.
+**Hotbox** is a single-file Bash hardening script for Linux servers. It configures firewalls, SSH hardening, fail2ban, auditd, kernel sysctl hardening, AppArmor/SELinux, account policies, sudo hardening, WireGuard VPN, SSH two-factor auth, Suricata IDS, ModSecurity WAF, file integrity monitoring, rootkit scanning, automatic security updates, and, optionally, a C2 infrastructure layer for authorized red-team engagements. Everything is controlled through flags, environment variables, or a config file; no build step required.
 
 Tested on: Ubuntu 22.04/24.04, Debian 12, Fedora 40, Rocky Linux 9, Arch Linux.
 
@@ -183,42 +182,6 @@ Hotbox auto-detects rpm-ostree systems (Fedora Silverblue/Kinoite/CoreOS) and bo
 
 Set `ENABLE_SBOM=yes` (or use `--profile=pci-webhost` / any profile that opts in) to snapshot the installed package set to `/var/lib/hotbox/sbom/` on every run. The first snapshot becomes the baseline; `--audit` on later runs reports how many packages have been added or removed since the baseline. Uses [syft](https://github.com/anchore/syft) when installed (produces CycloneDX JSON), or falls back to a native package-manager listing wrapped in a small JSON envelope.
 
-## GitHub Action
-
-Use hotbox directly in a CI/CD pipeline to harden self-hosted runners before sensitive steps:
-
-```yaml
-# .github/workflows/harden.yml
-jobs:
-  harden-and-scan:
-    runs-on: [self-hosted, linux]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Harden runner
-        uses: ./.github/actions/harden
-        with:
-          profile: aws-baseline
-          flags: '--dry-run'            # remove --dry-run to apply for real
-          audit-report: hotbox-report.html
-
-      - name: Upload report
-        uses: actions/upload-artifact@v4
-        with:
-          name: security-report
-          path: hotbox-report.html
-```
-
-The action accepts:
-
-| Input | Default | Description |
-|---|---|---|
-| `profile` | _(empty)_ | Named profile (e.g. `aws-baseline`) |
-| `flags` | `--harden=ssh --dry-run` | Additional hotbox flags passed verbatim |
-| `config-file` | _(empty)_ | Workspace-relative path to a `hotbox.conf` |
-| `enable-redteam` | `false` | Pass `--enable-redteam` |
-| `audit-report` | _(empty)_ | Write report to this path (`.json` or `.html`) |
-
 ## Cloud-init / user_data
 
 Bootstrap a new cloud instance with a hardened baseline at first boot:
@@ -249,37 +212,6 @@ AWS EC2 `UserData` example (shell):
 curl -fsSL https://raw.githubusercontent.com/Martian1337/hotbox/main/install.sh | bash
 ENABLE_KERNEL_HARDENING=yes ENABLE_ACCOUNT_HARDENING=yes ENABLE_SUDO_HARDENING=yes \
   ENABLE_AUTO_UPDATES=yes hotbox --profile=aws-baseline
-```
-
-## Packaging
-
-Build a distributable `.deb` or `.rpm` from the working tree (no source archive needed):
-
-```bash
-# Debian/Ubuntu .deb  (requires dpkg-deb)
-make deb
-# -> dist/hotbox_20260101.120000_all.deb
-
-# RPM  (requires rpm-build)
-make rpm
-# -> dist/hotbox-20260101.120000-1.noarch.rpm
-
-# Remove build artifacts
-make clean
-```
-
-The package version is derived from the HEAD commit timestamp (UTC) so it sorts correctly without manual tagging.
-
-Install the .deb:
-```bash
-sudo dpkg -i dist/hotbox_*.deb
-sudo hotbox --preflight-only
-```
-
-Install the .rpm:
-```bash
-sudo rpm -ivh dist/hotbox-*.noarch.rpm
-sudo hotbox --preflight-only
 ```
 
 ---
@@ -466,7 +398,7 @@ sudo hotbox --config=/etc/hotbox/hotbox.conf -ac
 </details>
 
 <details>
-<summary><strong>Automation flags (CI-friendly)</strong></summary>
+<summary><strong>Automation flags</strong></summary>
 
 ## Automation flags
 
@@ -500,7 +432,7 @@ sudo hotbox --harden=ssh
 sudo hotbox --harden=web
 sudo hotbox --harden
 
-# CI-safe dry run with JSON output
+# Automation-safe dry run with JSON output
 sudo hotbox --profile=secure-baseline --dry-run --log-format=json
 
 # Cloud / container profiles
@@ -617,24 +549,5 @@ The rollback script:
 - Resets OUTPUT firewall policy
 
 Rollback does not uninstall packages; manage those separately if needed.
-
-</details>
-
-<details>
-<summary><strong>CI and compatibility</strong></summary>
-
-## CI and compatibility
-
-The CI pipeline runs on every push and pull request:
-
-1. **Lint**; `bash -n` syntax check + ShellCheck (severity=error, SC2086/SC1091/SC2155 excluded)
-2. **Smoke tests**; run on six containers in parallel:
-   - Ubuntu 22.04, Ubuntu 24.04
-   - Debian 12
-   - Fedora 40
-   - Rocky Linux 9
-   - Arch Linux
-
-Each smoke test exercises: `--help`, `--c2-persist`, `--dry-run --c2-persist`, `--harden=ssh --dry-run`, `--profile=secure-baseline --preflight-only`, config file sourcing, and `--log-format=json`.
 
 </details>
