@@ -104,7 +104,7 @@ fi
 [ -z "$INPUT_DIR" ] && { echo "[ERROR] --input=DIR is required (or use --fetch)" >&2; exit 1; }
 [ ! -d "$INPUT_DIR" ] && { echo "[ERROR] input dir not found: $INPUT_DIR" >&2; exit 1; }
 
-# ---- aggregate ----
+# aggregate
 # For each JSON report: extract host + pass/warn/fail counts + findings.
 _extract_host() {
   local f="$1" hostname_hint

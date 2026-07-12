@@ -108,7 +108,7 @@ PURGEME_SCHEDULE="0 4 * * 0"   # cron: Sundays 4 AM
 # C2_LOG_REMOTE_PROTO="tcp"     # "tcp" (default, @@ reliable delivery) | "udp" (legacy, insecure)
 
 # -------- C2 (only used when SERVER_MODE is c2 or both) --------
-# SERVER_MODE="c2"            # c2 | web | both — usually set via flag
+# SERVER_MODE="c2"            # c2 | web | both; usually set via flag
 C2_PORT=4444
 C2_LOCALONLY="yes"          # bind C2 to loopback only; set "no" to expose (with firewall ACL)
 C2_RANDOMIZE_PORT="no"

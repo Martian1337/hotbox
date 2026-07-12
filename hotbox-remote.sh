@@ -120,7 +120,7 @@ _run_host() {
 
   # SECURITY: land uploaded files in a ROOT-owned temp directory instead of
   # /tmp. Between scp completion and `sudo bash`, any process running as the
-  # unprivileged SSH user could race to swap hotbox.sh with a payload —
+  # unprivileged SSH user could race to swap hotbox.sh with a payload ;
   # sudo would then execute the attacker's script as root. Prepare a fresh
   # root-only dir via sudo mktemp before uploading, then chown after upload.
   local remote_dir
