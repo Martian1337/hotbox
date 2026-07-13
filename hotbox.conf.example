@@ -1,0 +1,138 @@
+# Example hotbox configuration file.
+#
+# Use with: sudo ./hotbox.sh --config=/path/to/hotbox.conf
+#
+# The file is sourced as bash before flag parsing, so every variable below
+# becomes the script's default; flags on the command line still override.
+# Lines starting with '#' are comments.
+#
+# Tip: combine with --profile=NAME for a quick baseline, and override only
+# the knobs you care about here.
+
+# -------- Global --------
+SSH_ALLOWED_IP="127.0.0.1"     # Restrict SSH source; set to your jumpbox IP/CIDR. NEVER leave as 0.0.0.0/0 in production.
+IPV6_ENABLED="yes"
+FIREWALL_BACKEND="iptables"    # iptables | ufw
+SUMMARY_USE_FQDN="no"
+# SUMMARY_HOST_OVERRIDE="hotbox.example.com"
+
+# -------- Web --------
+INSTALL_NGINX="no"
+INSTALL_APACHE="no"
+
+# -------- fail2ban / auditd / /tmp / blocklists --------
+FAIL2BAN_BANTIME=3600
+FAIL2BAN_MAXRETRY=4
+ENABLE_AUDITD="no"
+ENABLE_TMP_HARDEN="no"
+ENABLE_BLOCKLISTS="no"
+ENABLE_SPAMHAUS="no"
+ENABLE_ETBLOCKS="no"
+
+# -------- Hardening modules --------
+ENABLE_KERNEL_HARDENING="no"    # sysctl: ASLR, syncookies, rp_filter, dmesg_restrict, etc.
+ENABLE_MAC="no"                 # AppArmor enforcing (Debian/Arch) or SELinux enforcing (RHEL)
+ENABLE_ACCOUNT_HARDENING="no"   # PAM pwquality, PASS_MAX_DAYS=90, pam_faillock deny=5
+ENABLE_AIDE="no"                # AIDE file integrity baseline + weekly cron check
+ENABLE_ROOTKIT_SCANNER="no"     # rkhunter install, signature update, weekly cron scan
+ENABLE_AUTO_UPDATES="no"        # unattended-upgrades (Debian) or dnf-automatic (RHEL)
+ENABLE_LYNIS="no"               # Lynis audit post-run; hardening index logged to /var/log/hotbox-lynis.log
+ENABLE_SUDO_HARDENING="no"      # requiretty, env_reset, input/output logging, 5-min timestamp
+ENABLE_WIREGUARD="no"           # Install WireGuard, generate keypair, write /etc/wireguard/wg0.conf
+# WG_PORT=51820
+# WG_INTERFACE="wg0"
+# WG_NETWORK="10.0.0.1/24"
+# WG_DNS="1.1.1.1"
+ENABLE_SSH_2FA="no"             # libpam-google-authenticator TOTP; users must run google-authenticator
+ENABLE_SURICATA="no"            # Suricata IDS + weekly suricata-update cron
+ENABLE_MODSECURITY="no"         # ModSecurity WAF + OWASP CRS (requires nginx or apache)
+# MODSEC_ENFORCEMENT_MODE="DetectionOnly"  # DetectionOnly | On
+
+# -------- Scheduled security audits --------
+ENABLE_SCHEDULED_AUDIT="no"
+# AUDIT_SCHEDULE="0 6 * * 1"   # cron: Mondays 6 AM
+# AUDIT_EMAIL="root"            # email recipient for audit summary
+# AUDIT_WEBHOOK_URL=""          # POST JSON report to this URL (optional)
+
+# -------- Container hardening --------
+ENABLE_CONTAINER_HARDENING="no"  # Harden Docker daemon: icc=false, userns-remap=default, no-new-privileges, log-driver=journald
+
+# -------- Cloud metadata hardening --------
+ENABLE_CLOUD_HARDENING="no"      # Block IMDS (169.254.169.254) for non-root; enforce IMDSv2 on AWS
+# CLOUD_PROVIDER="auto"          # auto | aws | gcp | azure | generic
+
+# -------- NTP/time-sync hardening --------
+ENABLE_NTP_HARDENING="no"        # Install chrony, minsources=2, restrict cmdallow, disable systemd-timesyncd
+
+# -------- DNS security --------
+ENABLE_DNS_SECURITY="no"         # Enable DNS-over-TLS + DNSSEC validation
+# DNS_MODE="stub"                # stub (systemd-resolved DoT) | unbound (local DNSSEC-validating resolver)
+
+# -------- SSH Certificate Authority --------
+ENABLE_SSH_CA="no"               # Create SSH CA, configure TrustedUserCAKeys in sshd; sign keys with hotbox-ssh-sign
+# SSH_CA_DIR="/etc/ssh/ca"       # Directory to store CA private/public keys
+
+# -------- Package integrity --------
+ENABLE_PACKAGE_INTEGRITY="no"    # Enforce GPG signing: AllowUnauthenticated=false (apt) / gpgcheck=1 (dnf) / SigLevel=Required (pacman)
+
+# -------- USB/peripheral control --------
+ENABLE_USB_CONTROL="no"          # Install and configure usbguard
+# USB_POLICY="allow-hid-block-storage"  # allow-hid-block-storage | allow-all | block-all
+
+# -------- SBOM (Software Bill of Materials) --------
+ENABLE_SBOM="no"                 # Snapshot installed packages; establish baseline for drift detection
+# SBOM_DIR="/var/lib/hotbox/sbom"
+
+# -------- Custom profile plugins --------
+# Drop shell fragments in this directory; --profile=NAME looks up NAME.conf
+# after checking built-ins. Plugins must be root-owned and non-world-writable.
+# HOTBOX_PROFILE_DIR="/etc/hotbox/profiles.d"
+
+# -------- OpSec (PatchMe / PurgeMe) --------
+ENABLE_PATCHME="no"
+PATCHME_SCHEDULE="0 3 * * 0"   # cron: Sundays 3 AM
+ENABLE_PURGEME="no"
+PURGEME_SCHEDULE="0 4 * * 0"   # cron: Sundays 4 AM
+
+# -------- Egress filtering DNS allowlist --------
+# EGRESS_DNS_RESOLVERS="1.1.1.1 1.0.0.1 9.9.9.9 149.112.112.112"
+# CLOUD_IMDS_ALLOW_UIDS="0"    # UIDs that may reach 169.254.169.254
+
+# -------- OWASP CRS pin (ModSecurity) --------
+# OWASP_CRS_TAG="v4.7.0"       # git tag or branch to pin the CRS clone
+
+# -------- SSH v6 ACL --------
+# SSH_ALLOWED_IP6=""            # If set, allows IPv6 SSH from this address; else v6 SSH is DROPPED
+
+# -------- Remote syslog --------
+# C2_LOG_REMOTE_PROTO="tcp"     # "tcp" (default, @@ reliable delivery) | "udp" (legacy, insecure)
+
+# -------- C2 (only used when SERVER_MODE is c2 or both) --------
+# SERVER_MODE="c2"            # c2 | web | both; usually set via flag
+C2_PORT=4444
+C2_LOCALONLY="yes"          # bind C2 to loopback only; set "no" to expose (with firewall ACL)
+C2_RANDOMIZE_PORT="no"
+# C2_PORT_MIN=1024
+# C2_PORT_MAX=65535
+
+C2_REVERSE_PROXY="no"
+# C2_PROXY_PORT=8080
+# C2_PROXY_BACKEND_PORT=4444
+
+C2_TLS="no"
+# C2_TLS_CERT=/etc/ssl/c2/server.crt
+# C2_TLS_KEY=/etc/ssl/c2/server.key
+
+C2_PERSISTENCE="no"           # See README on writing /etc/hotbox/c2-persist.sh
+# C2_PERSIST_METHOD=systemd   # systemd | cron
+
+# -------- Red-team / offensive tradecraft --------
+# All of these require --enable-redteam (or HOTBOX_ENABLE_REDTEAM=1).
+# Without the gate flag they're silently skipped with a warning.
+C2_LD_PRELOAD_HIDE="no"
+C2_DOMAIN_FRONTING="no"
+C2_STAGER_HOSTING="no"
+C2_OBFUSCATE_PROCESS="no"
+C2_TRAFFIC_SHAPING="no"
+C2_SUPPRESS_LOGS="no"
+# HOTBOX_ENABLE_REDTEAM=1
